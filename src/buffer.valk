@@ -1,3 +1,203 @@
+use valk.io
+
+/// Default maximum number of cells allowed in a single `Buffer` (4M cells) to prevent
+/// unchecked multiplication overflow or OOM from untrusted dimensions.
+value MAX_BUFFER_CELLS (4194304)
+value MAX_BUFFER_DIM (16384)
+
+fn sat_add(a: uint, b: uint) uint {
+    if a > uint.$max - b : return uint.$max
+    return a + b
+}
+
+fn sat_mul(a: uint, b: uint) uint {
+    if a == 0 || b == 0 : return 0
+    if a > uint.$max / b : return uint.$max
+    return a * b
+}
+
+fn clamp_buffer_dims(width: uint, height: uint) (uint, uint, uint) {
+    if width == 0 || height == 0 : return (width, height, 0)
+    let w = width > MAX_BUFFER_DIM ? MAX_BUFFER_DIM : width
+    let h = height > MAX_BUFFER_DIM ? MAX_BUFFER_DIM : height
+    let max_h = MAX_BUFFER_CELLS / w
+    if h > max_h : h = max_h
+    return (w, h, w * h)
+}
+
+/// Returns whether a codepoint is a C0, DEL, or C1 terminal control character
+/// (including ESC 0x1b and 8-bit CSI U+009B).
+fn is_unsafe_control(cp: u32) bool {
+    return cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)
+}
+
+/// Returns a pre-allocated single-byte string literal for printable ASCII (`0x20..0x7e`)
+/// to avoid per-character heap allocations in hot rendering and parsing paths.
+fn ascii_char_string(b: u8) String {
+    if b == ' ' : return " "
+    if b == '!' : return "!"
+    if b == '"' : return "\""
+    if b == '#' : return "#"
+    if b == '$' : return "$"
+    if b == '%' : return "%"
+    if b == '&' : return "&"
+    if b == '\'' : return "'"
+    if b == '(' : return "("
+    if b == ')' : return ")"
+    if b == '*' : return "*"
+    if b == '+' : return "+"
+    if b == ',' : return ","
+    if b == '-' : return "-"
+    if b == '.' : return "."
+    if b == '/' : return "/"
+    if b == '0' : return "0"
+    if b == '1' : return "1"
+    if b == '2' : return "2"
+    if b == '3' : return "3"
+    if b == '4' : return "4"
+    if b == '5' : return "5"
+    if b == '6' : return "6"
+    if b == '7' : return "7"
+    if b == '8' : return "8"
+    if b == '9' : return "9"
+    if b == ':' : return ":"
+    if b == ';' : return ";"
+    if b == '<' : return "<"
+    if b == '=' : return "="
+    if b == '>' : return ">"
+    if b == '?' : return "?"
+    if b == '@' : return "@"
+    if b == 'A' : return "A"
+    if b == 'B' : return "B"
+    if b == 'C' : return "C"
+    if b == 'D' : return "D"
+    if b == 'E' : return "E"
+    if b == 'F' : return "F"
+    if b == 'G' : return "G"
+    if b == 'H' : return "H"
+    if b == 'I' : return "I"
+    if b == 'J' : return "J"
+    if b == 'K' : return "K"
+    if b == 'L' : return "L"
+    if b == 'M' : return "M"
+    if b == 'N' : return "N"
+    if b == 'O' : return "O"
+    if b == 'P' : return "P"
+    if b == 'Q' : return "Q"
+    if b == 'R' : return "R"
+    if b == 'S' : return "S"
+    if b == 'T' : return "T"
+    if b == 'U' : return "U"
+    if b == 'V' : return "V"
+    if b == 'W' : return "W"
+    if b == 'X' : return "X"
+    if b == 'Y' : return "Y"
+    if b == 'Z' : return "Z"
+    if b == '[' : return "["
+    if b == '\\' : return "\\"
+    if b == ']' : return "]"
+    if b == '^' : return "^"
+    if b == '_' : return "_"
+    if b == '`' : return "`"
+    if b == 'a' : return "a"
+    if b == 'b' : return "b"
+    if b == 'c' : return "c"
+    if b == 'd' : return "d"
+    if b == 'e' : return "e"
+    if b == 'f' : return "f"
+    if b == 'g' : return "g"
+    if b == 'h' : return "h"
+    if b == 'i' : return "i"
+    if b == 'j' : return "j"
+    if b == 'k' : return "k"
+    if b == 'l' : return "l"
+    if b == 'm' : return "m"
+    if b == 'n' : return "n"
+    if b == 'o' : return "o"
+    if b == 'p' : return "p"
+    if b == 'q' : return "q"
+    if b == 'r' : return "r"
+    if b == 's' : return "s"
+    if b == 't' : return "t"
+    if b == 'u' : return "u"
+    if b == 'v' : return "v"
+    if b == 'w' : return "w"
+    if b == 'x' : return "x"
+    if b == 'y' : return "y"
+    if b == 'z' : return "z"
+    if b == '{' : return "{"
+    if b == '|' : return "|"
+    if b == '}' : return "}"
+    if b == '~' : return "~"
+    return " "
+}
+
+/// Sanitizes a cell symbol so C0/DEL/C1 control characters (including ESC `0x1b` and
+/// 8-bit CSI U+009B) can never be emitted raw to the terminal.
+///
+/// Fast-paths clean single-byte printable ASCII and clean UTF-8 strings with zero allocation.
+fn sanitize_symbol(symbol: String) String {
+    let len = symbol.bytes
+    if len == 0 : return " "
+    if len == 1 {
+        let b = symbol[0]
+        if b >= 0x20 && b < 0x7f : return symbol
+        return " "
+    }
+
+    let pos: uint = 0
+    let needs_clean = false
+    let has_visible = false
+    while pos < len {
+        let cp, n = utf8_decode_bytes(symbol, pos)
+        if n == 0 : break
+        if is_unsafe_control(cp) {
+            needs_clean = true
+            break
+        }
+        // Check if this byte sequence was invalid UTF-8 (decoded as U+FFFD with length 1)
+        if cp == 0xfffd && n == 1 {
+            needs_clean = true
+            break
+        }
+        if char_width(cp) > 0 : has_visible = true
+        pos += n
+    }
+
+    if !needs_clean {
+        return has_visible ? symbol : " "
+    }
+
+    let out = ByteBuffer.new(len)
+    let tmp = [u8]{ 0 x 4 }
+    pos = 0
+    has_visible = false
+    while pos < len {
+        let cp, n = utf8_decode_bytes(symbol, pos)
+        if n == 0 : break
+        pos += n
+        if is_unsafe_control(cp) : continue
+        if char_width(cp) > 0 : has_visible = true
+        let enc = utf8_encode_in(cp, tmp)
+        if enc > 0 : out.write(tmp.view(0, enc))
+    }
+    if out.length == 0 || !has_visible : return " "
+    return out.into_string()
+}
+
+/// Copies a slice range `[offset .. offset + len)` into a heap `String`.
+fn bytes_slice_to_string(bytes: local &[u8], offset: uint, len: uint) String {
+    if len == 0 || offset >= bytes.length : return ""
+    let avail = bytes.length - offset
+    let take = len < avail ? len : avail
+    if take == 1 {
+        let b = bytes[offset]
+        if b >= 0x20 && b < 0x7f : return ascii_char_string(b)
+    }
+    let out = ByteBuffer.new(take)
+    out.write(bytes.view(offset, take))
+    return out.into_string()
+}
 
 /// A rectangular region of terminal cells.
 + struct Rect {
@@ -20,19 +220,19 @@
         return this.width == 0 || this.height == 0
     }
 
-    /// Returns the exclusive right edge (`x + width`).
+    /// Returns the exclusive right edge (`x + width`, saturating on overflow).
     + fn right() uint {
-        return this.x + this.width
+        return sat_add(this.x, this.width)
     }
 
-    /// Returns the exclusive bottom edge (`y + height`).
+    /// Returns the exclusive bottom edge (`y + height`, saturating on overflow).
     + fn bottom() uint {
-        return this.y + this.height
+        return sat_add(this.y, this.height)
     }
 
-    /// Returns the total number of cells (`width * height`).
+    /// Returns the total number of cells (`width * height`, saturating on overflow).
     + fn area() uint {
-        return this.width * this.height
+        return sat_mul(this.width, this.height)
     }
 
     /// Returns whether the cell `(x, y)` lies inside this rectangle.
@@ -48,13 +248,24 @@
 
     /// Returns a rectangle inset by individual `top`, `right`, `bottom`, and `left` margins.
     + fn inner_margins(top: uint, right: uint, bottom: uint, left: uint) Rect {
-        let h_inset = left + right
-        let v_inset = top + bottom
+        let h_inset = sat_add(left, right)
+        let v_inset = sat_add(top, bottom)
         let w = this.width > h_inset ? this.width - h_inset : 0
         let h = this.height > v_inset ? this.height - v_inset : 0
-        let nx = w > 0 ? this.x + left : this.x + (left < this.width ? left : this.width)
-        let ny = h > 0 ? this.y + top : this.y + (top < this.height ? top : this.height)
-        return Rect { x: nx, y: ny, width: w, height: h }
+        let dx = w > 0 ? left : (left < this.width ? left : this.width)
+        let dy = h > 0 ? top : (top < this.height ? top : this.height)
+        return Rect { x: sat_add(this.x, dx), y: sat_add(this.y, dy), width: w, height: h }
+    }
+
+    /// Returns a `Rect` of size `width` x `height` centered inside `this`, clamped to `this`.
+    ///
+    /// Useful for positioning floating dialogs, modals, and popups.
+    + fn centered(width: uint, height: uint) Rect {
+        let w = width < this.width ? width : this.width
+        let h = height < this.height ? height : this.height
+        let dx = (this.width - w) / 2
+        let dy = (this.height - h) / 2
+        return Rect { x: sat_add(this.x, dx), y: sat_add(this.y, dy), width: w, height: h }
     }
 
     /// Returns the overlapping region between `this` and `other`, or an empty `Rect`.
@@ -74,13 +285,14 @@
     }
 }
 
-/// Decodes a single UTF-8 codepoint starting at byte `offset` in `s`.
+/// Zero-copy UTF-8 decoder operating directly on a byte slice starting at `offset`.
 ///
-/// Returns `(codepoint, byte_length)`. Invalid bytes decode as U+FFFD with length 1.
-+ fn utf8_decode_at(s: String, offset: uint) (u32, uint) {
-    let len = s.bytes
+/// Returns `(codepoint, byte_length)`. Invalid or truncated sequences, overlong encodings,
+/// and UTF-16 surrogates decode as U+FFFD with length 1.
++ fn utf8_decode_bytes(bytes: local &[u8], offset: uint) (u32, uint) {
+    let len = bytes.length
     if offset >= len : return (0, 0)
-    let b0 = s[offset]
+    let b0 = bytes[offset]
     if b0 < 0x80 : return (b0.to(u32), 1)
 
     let count: uint = 0
@@ -102,10 +314,10 @@
         return (0xfffd, 1)
     }
 
-    if offset + count > len : return (0xfffd, 1)
+    if count > len - offset : return (0xfffd, 1)
     let i: uint = 1
     while i < count {
-        let bx = s[offset + i]
+        let bx = bytes[offset + i]
         if (bx & 0xc0) != 0x80 : return (0xfffd, 1)
         cp = (cp << 6) | (bx & 0x3f).to(u32)
         i++
@@ -116,26 +328,58 @@
     return (cp, count)
 }
 
-/// Encodes a Unicode codepoint as a UTF-8 string.
-+ fn utf8_encode(cp: u32) String {
-    let out = ByteBuffer.new(4)
-    if cp < 0x80 {
-        out.write_byte(cp.to(u8))
-    } else if cp < 0x800 {
-        out.write_byte((0xc0 | (cp >> 6)).to(u8))
-        out.write_byte((0x80 | (cp & 0x3f)).to(u8))
-    } else if cp < 0x10000 {
-        out.write_byte((0xe0 | (cp >> 12)).to(u8))
-        out.write_byte((0x80 | ((cp >> 6) & 0x3f)).to(u8))
-        out.write_byte((0x80 | (cp & 0x3f)).to(u8))
-    } else if cp <= 0x10ffff {
-        out.write_byte((0xf0 | (cp >> 18)).to(u8))
-        out.write_byte((0x80 | ((cp >> 12) & 0x3f)).to(u8))
-        out.write_byte((0x80 | ((cp >> 6) & 0x3f)).to(u8))
-        out.write_byte((0x80 | (cp & 0x3f)).to(u8))
-    } else {
-        return "\u{fffd}"
+/// Decodes a single UTF-8 codepoint starting at byte `offset` in `s`.
+///
+/// Returns `(codepoint, byte_length)`. Invalid bytes decode as U+FFFD with length 1.
++ fn utf8_decode_at(s: String, offset: uint) (u32, uint) {
+    return utf8_decode_bytes(s, offset)
+}
+
+/// Encodes a Unicode codepoint as UTF-8 into caller-provided `out` slice without heap allocation.
+///
+/// UTF-16 surrogates (`0xd800..0xdfff`) and out-of-range codepoints (`> 0x10ffff`) are encoded
+/// as U+FFFD (`EF BF BD`). Returns the number of bytes written (`1..4`), or `0` if `out` is too small.
++ fn utf8_encode_in(cp: u32, out: local mut &[u8]) uint {
+    let c = cp
+    if c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) {
+        c = 0xfffd
     }
+    if c < 0x80 {
+        if out.length < 1 : return 0
+        out[0] = c.to(u8)
+        return 1
+    }
+    if c < 0x800 {
+        if out.length < 2 : return 0
+        out[0] = (0xc0 | (c >> 6)).to(u8)
+        out[1] = (0x80 | (c & 0x3f)).to(u8)
+        return 2
+    }
+    if c < 0x10000 {
+        if out.length < 3 : return 0
+        out[0] = (0xe0 | (c >> 12)).to(u8)
+        out[1] = (0x80 | ((c >> 6) & 0x3f)).to(u8)
+        out[2] = (0x80 | (c & 0x3f)).to(u8)
+        return 3
+    }
+    if out.length < 4 : return 0
+    out[0] = (0xf0 | (c >> 18)).to(u8)
+    out[1] = (0x80 | ((c >> 12) & 0x3f)).to(u8)
+    out[2] = (0x80 | ((c >> 6) & 0x3f)).to(u8)
+    out[3] = (0x80 | (c & 0x3f)).to(u8)
+    return 4
+}
+
+/// Encodes a Unicode codepoint as a UTF-8 string.
+///
+/// UTF-16 surrogates (`0xd800..0xdfff`) and invalid codepoints (`> 0x10ffff`) return `"\u{fffd}"`.
++ fn utf8_encode(cp: u32) String {
+    if cp >= 0x20 && cp < 0x7f : return ascii_char_string(cp.to(u8))
+    if cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) : return "\u{fffd}"
+    let tmp = [u8]{ 0 x 4 }
+    let n = utf8_encode_in(cp, tmp)
+    let out = ByteBuffer.new(n)
+    out.write(tmp.view(0, n))
     return out.into_string()
 }
 
@@ -200,24 +444,39 @@
     return 1
 }
 
-/// Returns the terminal display width in columns of a UTF-8 string.
-+ fn string_width(s: String) uint {
+/// Zero-copy display width computation in terminal columns over a UTF-8 byte slice.
++ fn bytes_width(bytes: local &[u8]) uint {
     let total: uint = 0
     let pos: uint = 0
-    let len = s.bytes
+    let len = bytes.length
     while pos < len {
-        let cp, n = utf8_decode_at(s, pos)
+        let b0 = bytes[pos]
+        if b0 >= 0x20 && b0 < 0x7f {
+            total++
+            pos++
+            continue
+        }
+        let cp, n = utf8_decode_bytes(bytes, pos)
         if n == 0 : break
-        total += char_width(cp)
+        total = sat_add(total, char_width(cp))
         pos += n
     }
     return total
 }
 
+/// Returns the terminal display width in columns of a UTF-8 string.
++ fn string_width(s: String) uint {
+    return bytes_width(s)
+}
+
 /// Returns the display width of a single cell symbol (`1` or `2`).
 fn symbol_width(sym: String) uint {
     if sym.bytes == 0 : return 1
-    let w = string_width(sym)
+    if sym.bytes == 1 {
+        let b = sym[0]
+        if b >= 0x20 && b < 0x7f : return 1
+    }
+    let w = bytes_width(sym)
     return w == 0 ? 1 : (w > 2 ? 2 : w)
 }
 
@@ -256,8 +515,10 @@ fn symbol_width(sym: String) uint {
     ~ cells: Array[Cell]
 
     /// Creates a blank buffer of `width` columns by `height` rows.
+    ///
+    /// Dimensions are safely bounded so `width * height` cannot overflow or exhaust memory.
     + static fn new(width: uint, height: uint) Buffer {
-        let total = width * height
+        let w, h, total = clamp_buffer_dims(width, height)
         let cells = Array[Cell].new(total)
         let i: uint = 0
         let blank = Cell.empty()
@@ -266,7 +527,7 @@ fn symbol_width(sym: String) uint {
             i++
         }
         return Buffer {
-            area: Rect.new(0, 0, width, height)
+            area: Rect.new(0, 0, w, h)
             cells: cells
         }
     }
@@ -287,9 +548,11 @@ fn symbol_width(sym: String) uint {
     }
 
     /// Resizes the buffer to `width` x `height` and clears all cells.
+    ///
+    /// Dimensions are safely bounded so `width * height` cannot overflow or exhaust memory.
     + fn resize(width: uint, height: uint) {
-        this.area = Rect.new(0, 0, width, height)
-        let total = width * height
+        let w, h, total = clamp_buffer_dims(width, height)
+        this.area = Rect.new(0, 0, w, h)
         this.cells = Array[Cell].new(total)
         let i: uint = 0
         let blank = Cell.empty()
@@ -332,13 +595,21 @@ fn symbol_width(sym: String) uint {
 
     /// Sets a single cell at `(x, y)` with `symbol` and `style`.
     ///
-    /// Out-of-bounds writes are ignored. Wide (2-column) characters mark the following cell
-    /// as a continuation (`skip = true`) and are replaced with a space if they would overflow
-    /// the right edge. Overwriting either half of an existing wide character clears its partner.
+    /// Control characters (C0, ESC `0x1b`, DEL `0x7f`, C1 `U+0080..U+009F`) are stripped so
+    /// untrusted text cannot inject terminal escape sequences. Out-of-bounds writes are ignored.
+    /// Wide (2-column) characters mark the following cell as a continuation (`skip = true`) and
+    /// are replaced with a space if they would overflow the right edge. Overwriting either half
+    /// of an existing wide character clears its partner.
     + fn set_cell(x: uint, y: uint, symbol: String, style: Style) {
         if !this.in_bounds(x, y) : return
-        let sym = symbol.bytes == 0 ? " " : symbol
+        let sym = sanitize_symbol(symbol)
         let w = symbol_width(sym)
+        this.set_cell_sanitized(x, y, sym, w, style)
+    }
+
+    fn set_cell_sanitized(x: uint, y: uint, symbol: String, width: uint, style: Style) {
+        let sym = symbol
+        let w = width
         if w == 2 && x + 1 >= this.area.width {
             // Wide character doesn't fit at the right edge
             sym = " "
@@ -394,63 +665,200 @@ fn symbol_width(sym: String) uint {
         }
     }
 
-    /// Writes `text` starting at `(x, y)` with `style`, clipping at the buffer edge.
+    /// Writes UTF-8 `bytes` starting at `(x, y)` with `style`, clipping at the buffer edge.
     ///
     /// Returns the number of columns written.
-    + fn set_string(x: uint, y: uint, text: String, style: Style) uint {
+    + fn set_bytes(x: uint, y: uint, bytes: local &[u8], style: Style) uint {
         if !this.in_bounds(x, y) : return 0
-        return this.set_string_clipped(x, y, this.area.width - x, text, style)
+        return this.set_bytes_clipped(x, y, this.area.width - x, bytes, style)
     }
 
-    /// Writes `text` starting at `(x, y)` with `style`, clipped to `max_width` columns
-    /// and the buffer bounds. Returns the number of columns written.
-    + fn set_string_clipped(x: uint, y: uint, max_width: uint, text: String, style: Style) uint {
+    /// Zero-copy / low-allocation write of UTF-8 `bytes` starting at `(x, y)` with `style`,
+    /// clipped to `max_width` columns and buffer bounds. Returns the number of columns written.
+    ///
+    /// Printable ASCII characters avoid heap allocation via a static single-character table.
+    /// Control bytes (C0, ESC, DEL, C1) are skipped safely.
+    + fn set_bytes_clipped(x: uint, y: uint, max_width: uint, bytes: local &[u8], style: Style) uint {
         if !this.in_bounds(x, y) || max_width == 0 : return 0
         let avail = this.area.width - x
         let limit = max_width < avail ? max_width : avail
         let col: uint = 0
         let pos: uint = 0
-        let len = text.bytes
+        let len = bytes.length
 
         while pos < len && col < limit {
-            let cp, n = utf8_decode_at(text, pos)
+            let b0 = bytes[pos]
+            // Fast path: printable ASCII without trailing combining mark
+            if b0 >= 0x20 && b0 < 0x7f {
+                let next_pos = pos + 1
+                if next_pos >= len || bytes[next_pos] < 0x80 {
+                    this.set_cell_sanitized(x + col, y, ascii_char_string(b0), 1, style)
+                    col++
+                    pos = next_pos
+                    continue
+                }
+            }
+
+            let cp, n = utf8_decode_bytes(bytes, pos)
             if n == 0 : break
+            if is_unsafe_control(cp) {
+                pos += n
+                continue
+            }
             let w = char_width(cp)
             if w == 0 {
                 pos += n
                 continue
             }
             if col + w > limit : break
-            let sym = text.range(pos, n)
-            // Attach trailing combining marks to this grapheme cell
+
+            // Attach trailing non-control zero-width combining marks to this grapheme cell
             let next_pos = pos + n
             while next_pos < len {
-                let ncp, nn = utf8_decode_at(text, next_pos)
+                let ncp, nn = utf8_decode_bytes(bytes, next_pos)
                 if nn == 0 : break
-                if char_width(ncp) != 0 || ncp < 0x20 : break
+                if char_width(ncp) != 0 || is_unsafe_control(ncp) : break
                 next_pos += nn
             }
-            if next_pos > pos + n {
-                sym = text.range(pos, next_pos - pos)
+
+            let sym: String = ""
+            if cp == 0xfffd && n == 1 && next_pos == pos + 1 {
+                sym = "\u{fffd}"
+            } else if next_pos == pos + 1 && b0 >= 0x20 && b0 < 0x7f {
+                sym = ascii_char_string(b0)
+            } else {
+                sym = bytes_slice_to_string(bytes, pos, next_pos - pos)
             }
-            this.set_cell(x + col, y, sym, style)
+            this.set_cell_sanitized(x + col, y, sym, w, style)
             col += w
             pos = next_pos
         }
         return col
     }
 
+    /// Writes `text` starting at `(x, y)` with `style`, clipping at the buffer edge.
+    ///
+    /// Returns the number of columns written.
+    + fn set_string(x: uint, y: uint, text: String, style: Style) uint {
+        return this.set_bytes(x, y, text, style)
+    }
+
+    /// Writes `text` starting at `(x, y)` with `style`, clipped to `max_width` columns
+    /// and the buffer bounds. Returns the number of columns written.
+    + fn set_string_clipped(x: uint, y: uint, max_width: uint, text: String, style: Style) uint {
+        return this.set_bytes_clipped(x, y, max_width, text, style)
+    }
+
+    /// Writes a single styled `Span` starting at `(x, y)`, clipped to `max_width` columns.
+    ///
+    /// Returns the number of columns written.
+    + fn set_span(x: uint, y: uint, max_width: uint, span: Span, base_style: Style (.{})) uint {
+        let st = base_style.patch(span.style)
+        return this.set_bytes_clipped(x, y, max_width, span.text, st)
+    }
+
+    /// Writes a rich-text `Line` starting at `(x, y)`, clipping at the buffer edge.
+    ///
+    /// Returns the number of columns written.
+    + fn set_line(x: uint, y: uint, line: Line) uint {
+        if !this.in_bounds(x, y) : return 0
+        return this.set_line_clipped(x, y, this.area.width - x, line)
+    }
+
+    /// Writes a rich-text `Line` starting at `(x, y)`, clipped to `max_width` columns.
+    ///
+    /// `base_style` is patched beneath `line.style` and each span's style.
+    /// Returns the number of columns written.
+    + fn set_line_clipped(x: uint, y: uint, max_width: uint, line: Line, base_style: Style (.{})) uint {
+        if !this.in_bounds(x, y) || max_width == 0 : return 0
+        let avail = this.area.width - x
+        let limit = max_width < avail ? max_width : avail
+        let line_style = base_style.patch(line.style)
+        let col: uint = 0
+        each line.spans as sp {
+            if col >= limit : break
+            let st = line_style.patch(sp.style)
+            let wrote = this.set_bytes_clipped(x + col, y, limit - col, sp.text, st)
+            col += wrote
+        }
+        return col
+    }
+
+    /// Writes a rich-text `Line` starting at `(x, y)`, skipping `scroll_x` display columns
+    /// from the left and clipping to `max_width` columns. Returns the number of columns written.
+    + fn set_line_scrolled(x: uint, y: uint, max_width: uint, scroll_x: uint, line: Line, base_style: Style (.{})) uint {
+        if scroll_x == 0 : return this.set_line_clipped(x, y, max_width, line, base_style)
+        if !this.in_bounds(x, y) || max_width == 0 : return 0
+        let avail = this.area.width - x
+        let limit = max_width < avail ? max_width : avail
+        let line_style = base_style.patch(line.style)
+        let src_col: uint = 0
+        let out_col: uint = 0
+
+        each line.spans as sp {
+            if out_col >= limit : break
+            let st = line_style.patch(sp.style)
+            let pos: uint = 0
+            let len = sp.text.bytes
+            while pos < len && out_col < limit {
+                let cp, n = utf8_decode_bytes(sp.text, pos)
+                if n == 0 : break
+                if is_unsafe_control(cp) {
+                    pos += n
+                    continue
+                }
+                let w = char_width(cp)
+                if w == 0 {
+                    pos += n
+                    continue
+                }
+                let next_pos = pos + n
+                while next_pos < len {
+                    let ncp, nn = utf8_decode_bytes(sp.text, next_pos)
+                    if nn == 0 : break
+                    if char_width(ncp) != 0 || is_unsafe_control(ncp) : break
+                    next_pos += nn
+                }
+
+                if src_col + w <= scroll_x {
+                    src_col += w
+                    pos = next_pos
+                    continue
+                }
+                if src_col < scroll_x {
+                    // Wide character straddling the left scroll edge: emit a spacer cell
+                    this.set_cell_sanitized(x + out_col, y, " ", 1, st)
+                    out_col++
+                    src_col += w
+                    pos = next_pos
+                    continue
+                }
+                if out_col + w > limit : break
+                let sym = (next_pos == pos + 1 && sp.text[pos] >= 0x20 && sp.text[pos] < 0x7f)
+                    ? ascii_char_string(sp.text[pos])
+                    : bytes_slice_to_string(sp.text, pos, next_pos - pos)
+                this.set_cell_sanitized(x + out_col, y, sym, w, st)
+                out_col += w
+                src_col += w
+                pos = next_pos
+            }
+        }
+        return out_col
+    }
+
     /// Fills `rect` (clipped to the buffer) with `symbol` and `style`.
     + fn fill(rect: Rect, symbol: String, style: Style) {
         let clip = this.area.intersection(rect)
         if clip.is_empty() : return
+        let sym = sanitize_symbol(symbol)
+        let w = symbol_width(sym)
         let y = clip.y
         let y_end = clip.bottom()
         let x_end = clip.right()
         while y < y_end {
             let x = clip.x
             while x < x_end {
-                this.set_cell(x, y, symbol, style)
+                this.set_cell_sanitized(x, y, sym, w, style)
                 x++
             }
             y++
@@ -475,30 +883,41 @@ fn symbol_width(sym: String) uint {
         }
     }
 
-    /// Returns the plain text of row `y` (without ANSI styles), or `""` if out of bounds.
-    + fn row_text(y: uint) String {
-        if y >= this.area.height : return ""
-        let out = ByteBuffer.new(this.area.width)
+    /// Appends the plain text of row `y` (without ANSI styles) directly into `out`.
+    ///
+    /// Does nothing if `y` is out of bounds. Avoids intermediate buffer and string allocations.
+    + fn write_row_text(y: uint, out: ByteBuffer) {
+        if y >= this.area.height : return
         let x: uint = 0
         let w = this.area.width
+        let row_base = y * w
         while x < w {
-            let c = this.cells[this.index_of(x, y)]
+            let c = this.cells[row_base + x]
             if !c.skip {
                 out.write(c.symbol.bytes == 0 ? " " : c.symbol)
             }
             x++
         }
+    }
+
+    /// Returns the plain text of row `y` (without ANSI styles), or `""` if out of bounds.
+    + fn row_text(y: uint) String {
+        if y >= this.area.height : return ""
+        let out = ByteBuffer.new(this.area.width)
+        this.write_row_text(y, out)
         return out.into_string()
     }
 
     /// Returns all rows joined by `"\n"`, useful for snapshot assertions in tests.
     + fn to_plain_string() String {
-        let out = ByteBuffer.new((this.area.width + 1) * this.area.height)
+        let cap = sat_mul(sat_add(this.area.width, 1), this.area.height)
+        if cap > MAX_BUFFER_CELLS : cap = MAX_BUFFER_CELLS
+        let out = ByteBuffer.new(cap)
         let y: uint = 0
         let h = this.area.height
         while y < h {
             if y > 0 : out.write_byte('\n')
-            out.write(this.row_text(y))
+            this.write_row_text(y, out)
             y++
         }
         return out.into_string()
@@ -509,6 +928,11 @@ fn symbol_width(sym: String) uint {
     /// When `full_redraw` is `true` or the buffer dimensions changed, clears the screen first
     /// and redraws every non-blank cell.
     + fn diff_to_ansi(prev: Buffer, out: ByteBuffer, full_redraw: bool (false)) {
+        this.diff_to_ansi_for(prev, out, .truecolor, full_redraw)
+    }
+
+    /// Emits minimal ANSI escape sequences into `out`, downgrading cell colors to `profile`.
+    + fn diff_to_ansi_for(prev: Buffer, out: ByteBuffer, profile: ColorProfile, full_redraw: bool (false)) {
         let size_changed = this.area.width != prev.area.width || this.area.height != prev.area.height
         let do_full = full_redraw || size_changed
         let cur_style = Style.default()
@@ -527,9 +951,10 @@ fn symbol_width(sym: String) uint {
         let w = this.area.width
         let y: uint = 0
         while y < h {
+            let row_base = y * w
             let x: uint = 0
             while x < w {
-                let idx = y * w + x
+                let idx = row_base + x
                 let cell = this.cells[idx]
                 if cell.skip {
                     x++
@@ -552,12 +977,14 @@ fn symbol_width(sym: String) uint {
                         out.write_uint_ascii(x + 1)
                         out.write_byte('H')
                     }
-                    cell.style.write_sgr_diff(cur_style, out)
-                    cur_style = cell.style
+                    let eff_style = profile == .truecolor ? cell.style : cell.style.downgrade(profile)
+                    eff_style.write_sgr_diff(cur_style, out)
+                    cur_style = eff_style
 
                     let sym = cell.symbol.bytes == 0 ? " " : cell.symbol
                     out.write(sym)
-                    let cw = symbol_width(sym)
+                    // O(1) display width lookup using the trailing cell's skip flag
+                    let cw: uint = (x + 1 < w && this.cells[idx + 1].skip) ? 2 : 1
                     last_x = x + cw
                     last_y = y
                     has_cursor = true
@@ -569,6 +996,15 @@ fn symbol_width(sym: String) uint {
 
         if !cur_style.is_default() {
             out.write("\x1b[0m")
+        }
+    }
+
+    /// Streams minimal ANSI diff escape sequences into any `io.Writer`.
+    + fn diff_to_ansi_into(prev: Buffer, out: io.Writer, full_redraw: bool (false)) !io.IoError {
+        let scratch = ByteBuffer.new(4096)
+        this.diff_to_ansi(prev, scratch, full_redraw)
+        if scratch.length > 0 {
+            io.write_all(out, scratch.view(0, scratch.length)) !>
         }
     }
 }

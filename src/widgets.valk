@@ -5,7 +5,7 @@
     + fn render(area: Rect, buf: Buffer);
 }
 
-/// Horizontal text alignment used by `Block` titles and `Paragraph` lines.
+/// Horizontal text alignment used by `Block` titles, `Paragraph` lines, `Table` columns, and `Divider`.
 + enum Alignment {
     /// Align to the left edge.
     left
@@ -27,6 +27,38 @@
     double
     /// Heavy / thick box drawing (`┏━┓┃┗┛`).
     thick
+}
+
+/// Selective border edge mask for `Block` (defaults to all four sides enabled).
++ struct BorderSides {
+    /// Draw top border edge.
+    + top: bool (true)
+    /// Draw right border edge.
+    + right: bool (true)
+    /// Draw bottom border edge.
+    + bottom: bool (true)
+    /// Draw left border edge.
+    + left: bool (true)
+
+    /// All four border edges enabled.
+    + static fn all() BorderSides {
+        return BorderSides { top: true, right: true, bottom: true, left: true }
+    }
+
+    /// No border edges enabled.
+    + static fn none() BorderSides {
+        return BorderSides { top: false, right: false, bottom: false, left: false }
+    }
+
+    /// Only top and bottom edges enabled.
+    + static fn top_bottom() BorderSides {
+        return BorderSides { top: true, right: false, bottom: true, left: false }
+    }
+
+    /// Only left and right edges enabled.
+    + static fn left_right() BorderSides {
+        return BorderSides { top: false, right: true, bottom: false, left: true }
+    }
 }
 
 /// Inner padding inside a `Block`.
@@ -87,21 +119,32 @@ fn border_chars(kind: BorderType) BorderChars {
 
 fn aligned_x(base_x: uint, width: uint, content_width: uint, alignment: Alignment) uint {
     if content_width >= width : return base_x
-    if alignment == .center : return base_x + (width - content_width) / 2
-    if alignment == .right : return base_x + (width - content_width)
+    if alignment == .center : return sat_add(base_x, (width - content_width) / 2)
+    if alignment == .right : return sat_add(base_x, width - content_width)
     return base_x
 }
 
-/// A container widget that draws an optional border, title, background fill, and inner padding.
+/// A container widget that draws an optional border (full or selective sides), top and bottom
+/// titles (plain or rich-text `Line`), background fill, and inner padding.
 + class Block is Widget {
-    /// Optional title drawn on the top edge.
+    /// Optional plain-text title drawn on the top edge.
     + title: String ("")
-    /// Horizontal alignment of `title`.
+    /// Optional rich-text `Line` title drawn on the top edge (takes precedence over `title` when set).
+    + title_line: ?Line (null)
+    /// Horizontal alignment of the top title.
     + title_alignment: Alignment (.left)
-    /// Style applied to `title` (patched on top of `border_style`).
+    /// Style applied to the title (patched on top of `border_style`).
     + title_style: Style (.{})
+    /// Optional plain-text title drawn on the bottom edge.
+    + bottom_title: String ("")
+    /// Optional rich-text `Line` title drawn on the bottom edge (takes precedence over `bottom_title`).
+    + bottom_title_line: ?Line (null)
+    /// Horizontal alignment of the bottom title.
+    + bottom_title_alignment: Alignment (.left)
     /// Border drawing style (`none`, `plain`, `rounded`, `double`, `thick`).
     + borders: BorderType (.plain)
+    /// Which edges of the border are drawn when `borders != BorderType.none`.
+    + border_sides: BorderSides (BorderSides.all())
     /// Style applied to the border characters.
     + border_style: Style (.{})
     /// Base background/foreground style filled across the entire block area.
@@ -109,18 +152,22 @@ fn aligned_x(base_x: uint, width: uint, content_width: uint, alignment: Alignmen
     /// Inner padding inside the border.
     + padding: Padding (.{})
 
-    /// Returns the content `Rect` inside this block's border and padding.
+    /// Returns the content `Rect` inside this block's enabled border edges and padding.
     + fn inner(area: Rect) Rect {
-        let b: uint = this.borders == .none ? 0 : 1
+        let has_b = this.borders != .none
+        let bt: uint = (has_b && this.border_sides.top) ? 1 : 0
+        let br: uint = (has_b && this.border_sides.right) ? 1 : 0
+        let bb: uint = (has_b && this.border_sides.bottom) ? 1 : 0
+        let bl: uint = (has_b && this.border_sides.left) ? 1 : 0
         return area.inner_margins(
-            b + this.padding.top,
-            b + this.padding.right,
-            b + this.padding.bottom,
-            b + this.padding.left
+            sat_add(bt, this.padding.top),
+            sat_add(br, this.padding.right),
+            sat_add(bb, this.padding.bottom),
+            sat_add(bl, this.padding.left)
         )
     }
 
-    /// Renders the block background, border, and title into `buf`.
+    /// Renders the block background, border, and titles into `buf`, strictly clipped to `buf.area`.
     + fn render(area: Rect, buf: Buffer) {
         let clip = buf.area.intersection(area)
         if clip.is_empty() : return
@@ -131,52 +178,114 @@ fn aligned_x(base_x: uint, width: uint, content_width: uint, alignment: Alignmen
 
         let bstyle = this.style.patch(this.border_style)
         let tstyle = bstyle.patch(this.title_style)
+        let has_b = this.borders != .none
 
-        if this.borders != .none {
+        let x1 = area.x
+        let y1 = area.y
+        let x2 = area.right() - 1
+        let y2 = area.bottom() - 1
+        let cx_start = clip.x
+        let cx_end = clip.right() - 1
+        let cy_start = clip.y
+        let cy_end = clip.bottom() - 1
+
+        if has_b {
             let chars = border_chars(this.borders)
-            let x1 = area.x
-            let y1 = area.y
-            let x2 = area.right() - 1
-            let y2 = area.bottom() - 1
+            let s = this.border_sides
 
-            // Horizontal edges
-            let x = x1
-            while x <= x2 {
-                buf.set_cell(x, y1, chars.horizontal, bstyle)
-                if y2 > y1 : buf.set_cell(x, y2, chars.horizontal, bstyle)
-                x++
+            // Horizontal edges (clamped strictly to clip)
+            if s.top && y1 >= cy_start && y1 <= cy_end {
+                let x = cx_start
+                while x <= cx_end {
+                    buf.set_cell(x, y1, chars.horizontal, bstyle)
+                    x++
+                }
             }
-            // Vertical edges
-            let y = y1
-            while y <= y2 {
-                buf.set_cell(x1, y, chars.vertical, bstyle)
-                if x2 > x1 : buf.set_cell(x2, y, chars.vertical, bstyle)
-                y++
+            if s.bottom && (y2 > y1 || !s.top) && y2 >= cy_start && y2 <= cy_end {
+                let x = cx_start
+                while x <= cx_end {
+                    buf.set_cell(x, y2, chars.horizontal, bstyle)
+                    x++
+                }
             }
-            // Corners
-            buf.set_cell(x1, y1, chars.top_left, bstyle)
-            if x2 > x1 : buf.set_cell(x2, y1, chars.top_right, bstyle)
-            if y2 > y1 : buf.set_cell(x1, y2, chars.bottom_left, bstyle)
-            if x2 > x1 && y2 > y1 : buf.set_cell(x2, y2, chars.bottom_right, bstyle)
+            // Vertical edges (clamped strictly to clip)
+            if s.left && x1 >= cx_start && x1 <= cx_end {
+                let y = cy_start
+                while y <= cy_end {
+                    buf.set_cell(x1, y, chars.vertical, bstyle)
+                    y++
+                }
+            }
+            if s.right && (x2 > x1 || !s.left) && x2 >= cx_start && x2 <= cx_end {
+                let y = cy_start
+                while y <= cy_end {
+                    buf.set_cell(x2, y, chars.vertical, bstyle)
+                    y++
+                }
+            }
+            // Corners (drawn only when both adjacent sides are enabled)
+            if s.top && s.left {
+                buf.set_cell(x1, y1, chars.top_left, bstyle)
+            }
+            if s.top && s.right && x2 > x1 {
+                buf.set_cell(x2, y1, chars.top_right, bstyle)
+            }
+            if s.bottom && s.left && y2 > y1 {
+                buf.set_cell(x1, y2, chars.bottom_left, bstyle)
+            }
+            if s.bottom && s.right && x2 > x1 && y2 > y1 {
+                buf.set_cell(x2, y2, chars.bottom_right, bstyle)
+            }
         }
 
-        if this.title.bytes > 0 {
-            let inset: uint = this.borders == .none ? 0 : 1
-            if area.width > inset * 2 {
-                let max_w = area.width - inset * 2
+        let left_inset: uint = (has_b && this.border_sides.left) ? 1 : 0
+        let right_inset: uint = (has_b && this.border_sides.right) ? 1 : 0
+        let total_inset = left_inset + right_inset
+
+        if area.width > total_inset {
+            let max_w = area.width - total_inset
+            let title_base_x = sat_add(area.x, left_inset)
+
+            // Top title
+            let tl = this.title_line
+            if isset(tl) {
+                let tw = tl.width()
+                let align = tl.alignment ?? this.title_alignment
+                let tx = aligned_x(title_base_x, max_w, tw, align)
+                buf.set_line_clipped(tx, y1, max_w, tl, tstyle)
+            } else if this.title.bytes > 0 {
                 let tw = string_width(this.title)
-                let tx = aligned_x(area.x + inset, max_w, tw, this.title_alignment)
-                buf.set_string_clipped(tx, area.y, max_w, this.title, tstyle)
+                let tx = aligned_x(title_base_x, max_w, tw, this.title_alignment)
+                buf.set_string_clipped(tx, y1, max_w, this.title, tstyle)
+            }
+
+            // Bottom title (requires at least 2 rows so it doesn't overwrite top title)
+            if y2 > y1 {
+                let btl = this.bottom_title_line
+                if isset(btl) {
+                    let tw = btl.width()
+                    let align = btl.alignment ?? this.bottom_title_alignment
+                    let tx = aligned_x(title_base_x, max_w, tw, align)
+                    buf.set_line_clipped(tx, y2, max_w, btl, tstyle)
+                } else if this.bottom_title.bytes > 0 {
+                    let tw = string_width(this.bottom_title)
+                    let tx = aligned_x(title_base_x, max_w, tw, this.bottom_title_alignment)
+                    buf.set_string_clipped(tx, y2, max_w, this.bottom_title, tstyle)
+                }
             }
         }
     }
 }
 
-/// Multi-line text widget supporting word wrapping, alignment, vertical scrolling, and an optional `Block`.
+/// Multi-line text widget supporting plain text or rich-text `Line`s, word wrapping
+/// (preserving indentation and expanding tabs), alignment, vertical and horizontal scrolling,
+/// and an optional `Block`.
 + class Paragraph is Widget {
-    /// Text content (may contain `\n` line breaks).
+    /// Plain text content (may contain `\n` line breaks). Ignored when `lines` is non-empty.
     + text: String ("")
-    /// Style applied to the text.
+    /// Optional rich-text styled `Line`s (takes precedence over `text` when non-empty).
+    + lines: Array[Line] (.{})
+    /// Style applied to the text (or base style beneath `lines`).
     + style: Style (.{})
     /// Horizontal alignment of each visual line.
     + alignment: Alignment (.left)
@@ -184,28 +293,65 @@ fn aligned_x(base_x: uint, width: uint, content_width: uint, alignment: Alignmen
     + wrap: bool (true)
     /// Number of visual lines to skip from the top.
     + scroll: uint (0)
+    /// Number of display columns to skip from the left (horizontal scroll).
+    + scroll_x: uint (0)
+    /// Number of spaces used to expand tab (`\t`) characters (default `4`).
+    + tab_width: uint (4)
     /// Optional surrounding `Block`.
     + block: ?Block (null)
 
-    /// Creates a `Paragraph` with the given `text`.
+    /// Creates a `Paragraph` with the given plain `text`.
     + static fn new(text: String) Paragraph {
         return Paragraph { text: text }
     }
 
-    /// Computes the wrapped visual lines for `max_width` columns.
-    + fn wrapped_lines(max_width: uint) Array[String] {
-        let lines = Array[String].new()
-        if max_width == 0 : return lines
+    /// Creates a `Paragraph` from rich-text styled `Line`s.
+    + static fn from_lines(lines: Array[Line]) Paragraph {
+        return Paragraph { lines: lines }
+    }
 
-        let raw_lines = split_lines(this.text)
-        each raw_lines as raw {
-            if !this.wrap {
-                lines.append(raw)
-                continue
+    /// Computes all wrapped visual lines for `max_width` columns.
+    + fn wrapped_lines(max_width: uint) Array[String] {
+        return this.wrapped_lines_limited(max_width, 0)
+    }
+
+    fn wrapped_lines_limited(max_width: uint, max_visual_lines: uint) Array[String] {
+        let out = Array[String].new()
+        if max_width == 0 : return out
+
+        let len = this.text.bytes
+        let start: uint = 0
+        let i: uint = 0
+        while i <= len {
+            if i == len || this.text[i] == '\n' {
+                let end = i
+                if end > start && this.text[end - 1] == '\r' : end--
+                let raw = expand_tabs(this.text.range(start, end - start), this.tab_width)
+                if !this.wrap {
+                    out.append(raw)
+                } else {
+                    wrap_single_line(raw, max_width, out, max_visual_lines)
+                }
+                if max_visual_lines > 0 && out.length >= max_visual_lines : break
+                start = i + 1
             }
-            wrap_single_line(raw, max_width, lines)
+            i++
         }
-        return lines
+        return out
+    }
+
+    fn wrapped_rich_lines_limited(max_width: uint, max_visual_lines: uint) Array[Line] {
+        let out = Array[Line].new()
+        if max_width == 0 : return out
+        each this.lines as line {
+            if !this.wrap {
+                out.append(expand_line_tabs(line, this.tab_width))
+            } else {
+                wrap_styled_line(expand_line_tabs(line, this.tab_width), max_width, out, max_visual_lines)
+            }
+            if max_visual_lines > 0 && out.length >= max_visual_lines : break
+        }
+        return out
     }
 
     /// Renders the paragraph into `buf` within `area`.
@@ -222,41 +368,133 @@ fn aligned_x(base_x: uint, width: uint, content_width: uint, alignment: Alignmen
             buf.fill(inner, " ", this.style)
         }
 
-        let lines = this.wrapped_lines(inner.width)
+        let needed = sat_add(this.scroll, inner.height)
+
+        if this.lines.length > 0 {
+            let vlines = this.wrapped_rich_lines_limited(inner.width, needed)
+            let row: uint = 0
+            while row < inner.height {
+                let idx = sat_add(this.scroll, row)
+                if idx >= vlines.length : break
+                let line = vlines[idx]
+                let align = line.alignment ?? this.alignment
+                if this.scroll_x > 0 {
+                    buf.set_line_scrolled(inner.x, inner.y + row, inner.width, this.scroll_x, line, this.style)
+                } else {
+                    let lw = line.width()
+                    let x = aligned_x(inner.x, inner.width, lw, align)
+                    buf.set_line_clipped(x, inner.y + row, inner.width, line, this.style)
+                }
+                row++
+            }
+            return
+        }
+
+        let lines = this.wrapped_lines_limited(inner.width, needed)
         let row: uint = 0
         while row < inner.height {
-            let idx = this.scroll + row
+            let idx = sat_add(this.scroll, row)
             if idx >= lines.length : break
             let line = lines[idx]
-            let lw = string_width(line)
-            let x = aligned_x(inner.x, inner.width, lw, this.alignment)
-            buf.set_string_clipped(x, inner.y + row, inner.width, line, this.style)
+            if this.scroll_x > 0 {
+                let tmp_line = Line.raw(line)
+                buf.set_line_scrolled(inner.x, inner.y + row, inner.width, this.scroll_x, tmp_line, this.style)
+            } else {
+                let lw = string_width(line)
+                let x = aligned_x(inner.x, inner.width, lw, this.alignment)
+                buf.set_string_clipped(x, inner.y + row, inner.width, line, this.style)
+            }
             row++
         }
     }
 }
 
-fn split_lines(text: String) Array[String] {
-    let out = Array[String].new()
-    let len = text.bytes
-    let start: uint = 0
+fn expand_tabs(s: String, tab_width: uint) String {
+    let len = s.bytes
+    if len == 0 : return s
+    let has_tab = false
     let i: uint = 0
     while i < len {
-        if text[i] == '\n' {
-            let end = i
-            if end > start && text[end - 1] == '\r' : end--
-            out.append(text.range(start, end - start))
-            start = i + 1
+        if s[i] == '\t' {
+            has_tab = true
+            break
         }
         i++
     }
-    let tail_end = len
-    if tail_end > start && text[tail_end - 1] == '\r' : tail_end--
-    out.append(text.range(start, tail_end - start))
-    return out
+    if !has_tab : return s
+    let tw = tab_width == 0 ? 1 : tab_width
+    let out = ByteBuffer.new(len + tw * 2)
+    let col: uint = 0
+    let pos: uint = 0
+    while pos < len {
+        let b = s[pos]
+        if b == '\t' {
+            let spaces = tw - (col % tw)
+            let k: uint = 0
+            while k < spaces {
+                out.write_byte(' ')
+                k++
+            }
+            col += spaces
+            pos++
+            continue
+        }
+        let cp, n = utf8_decode_bytes(s, pos)
+        if n == 0 : break
+        out.write(s.view(pos, n))
+        col += char_width(cp)
+        pos += n
+    }
+    return out.into_string()
 }
 
-fn wrap_single_line(line: String, max_width: uint, out: Array[String]) {
+fn expand_line_tabs(line: Line, tab_width: uint) Line {
+    let has_tab = false
+    each line.spans as sp {
+        let i: uint = 0
+        while i < sp.text.bytes {
+            if sp.text[i] == '\t' {
+                has_tab = true
+                break
+            }
+            i++
+        }
+        if has_tab : break
+    }
+    if !has_tab : return line
+    let tw = tab_width == 0 ? 1 : tab_width
+    let spans = Array[Span].new(line.spans.length)
+    let col: uint = 0
+    each line.spans as sp {
+        let out = ByteBuffer.new(sp.text.bytes)
+        let pos: uint = 0
+        let len = sp.text.bytes
+        while pos < len {
+            if sp.text[pos] == '\t' {
+                let spaces = tw - (col % tw)
+                let k: uint = 0
+                while k < spaces {
+                    out.write_byte(' ')
+                    k++
+                }
+                col += spaces
+                pos++
+                continue
+            }
+            let cp, n = utf8_decode_bytes(sp.text, pos)
+            if n == 0 : break
+            out.write(sp.text.view(pos, n))
+            col += char_width(cp)
+            pos += n
+        }
+        spans.append(Span.styled(out.into_string(), sp.style))
+    }
+    return Line { spans: spans, style: line.style, alignment: line.alignment }
+}
+
+// Wraps a single line preserving leading indentation and internal multiple spaces,
+// breaking cleanly at space runs and hard-breaking overlong words.
+fn wrap_single_line(line: String, max_width: uint, out: Array[String], max_lines: uint) {
     if line.bytes == 0 {
         out.append("")
         return
@@ -266,83 +504,285 @@ fn wrap_single_line(line: String, max_width: uint, out: Array[String]) {
         return
     }
 
-    // Split into words separated by ASCII spaces while preserving wrapping cleanly
-    let words = Array[String].new()
     let len = line.bytes
     let pos: uint = 0
-    while pos < len {
-        while pos < len && line[pos] == ' ' : pos++
-        if pos >= len : break
-        let wstart = pos
-        while pos < len && line[pos] != ' ' : pos++
-        words.append(line.range(wstart, pos - wstart))
-    }
-
-    if words.length == 0 {
-        out.append("")
-        return
-    }
-
     let current = ByteBuffer.new(max_width)
     let cur_w: uint = 0
 
-    each words as word {
-        let ww = string_width(word)
+    // Preserve leading spaces at the start of the line
+    let lead_start = pos
+    while pos < len && line[pos] == ' ' : pos++
+    if pos > lead_start {
+        let lead_count = pos - lead_start
+        // Emit leading spaces up to max_width (wrapping if indentation alone exceeds max_width)
+        let rem_sp = lead_count
+        while rem_sp > 0 {
+            if max_lines > 0 && out.length >= max_lines : return
+            let room = max_width - cur_w
+            if room == 0 {
+                out.append(current.to_string())
+                current.clear()
+                cur_w = 0
+                room = max_width
+            }
+            let take = rem_sp < room ? rem_sp : room
+            let k: uint = 0
+            while k < take {
+                current.write_byte(' ')
+                k++
+            }
+            cur_w += take
+            rem_sp -= take
+        }
+    }
+
+    if pos >= len {
+        if current.length > 0 : out.append(current.to_string())
+        else : out.append("")
+        return
+    }
+
+    while pos < len {
+        if max_lines > 0 && out.length >= max_lines : return
+
+        // Capture any space run separating words
+        let sp_start = pos
+        while pos < len && line[pos] == ' ' : pos++
+        let sp_count = pos - sp_start
+        if pos >= len : break
+
+        // Capture next non-space word
+        let w_start = pos
+        while pos < len && line[pos] != ' ' : pos++
+        let w_len = pos - w_start
+        let w_slice = line.view(w_start, w_len)
+        let ww = bytes_width(w_slice)
+
         if cur_w == 0 {
             if ww <= max_width {
-                current.write(word)
+                current.write(w_slice)
                 cur_w = ww
             } else {
-                // Hard-break a single word longer than max_width
-                push_broken_word(word, max_width, out, current)
-                cur_w = string_width(current.to_string())
+                cur_w = push_broken_word(w_slice, max_width, 0, out, current, max_lines)
             }
-        } else if cur_w + 1 + ww <= max_width {
-            current.write_byte(' ')
-            current.write(word)
-            cur_w += 1 + ww
+        } else if cur_w + sp_count + ww <= max_width {
+            let k: uint = 0
+            while k < sp_count {
+                current.write_byte(' ')
+                k++
+            }
+            current.write(w_slice)
+            cur_w += sp_count + ww
+        } else if sp_count == 0 && cur_w + ww > max_width {
+            // Leading spaces followed immediately by a word that overflows: fill current line instead of emitting blank spaces
+            cur_w = push_broken_word(w_slice, max_width, cur_w, out, current, max_lines)
         } else {
             out.append(current.to_string())
             current.clear()
             cur_w = 0
+            if max_lines > 0 && out.length >= max_lines : return
             if ww <= max_width {
-                current.write(word)
+                current.write(w_slice)
                 cur_w = ww
             } else {
-                push_broken_word(word, max_width, out, current)
-                cur_w = string_width(current.to_string())
+                cur_w = push_broken_word(w_slice, max_width, 0, out, current, max_lines)
             }
         }
     }
 
-    if current.length > 0 {
+    if current.length > 0 && (max_lines == 0 || out.length < max_lines) {
         out.append(current.to_string())
     }
 }
 
-fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder: ByteBuffer) {
+fn push_broken_word(
+    word: local &[u8],
+    max_width: uint,
+    start_w: uint,
+    out: Array[String],
+    remainder: ByteBuffer,
+    max_lines: uint
+) uint {
     let pos: uint = 0
-    let len = word.bytes
-    let line_w: uint = 0
+    let len = word.length
+    let line_w = start_w
     while pos < len {
-        let cp, n = utf8_decode_at(word, pos)
+        let cp, n = utf8_decode_bytes(word, pos)
         if n == 0 : break
         let cw = char_width(cp)
+        // Attach trailing combining marks to keep graphemes unbroken
+        let next_pos = pos + n
+        while next_pos < len {
+            let ncp, nn = utf8_decode_bytes(word, next_pos)
+            if nn == 0 : break
+            if char_width(ncp) != 0 || is_unsafe_control(ncp) : break
+            next_pos += nn
+        }
         if line_w > 0 && line_w + cw > max_width {
             out.append(remainder.to_string())
             remainder.clear()
             line_w = 0
+            if max_lines > 0 && out.length >= max_lines : return 0
         }
-        remainder.write(word.range(pos, n))
+        remainder.write(word.view(pos, next_pos - pos))
         line_w += cw
-        pos += n
+        pos = next_pos
+    }
+    return line_w
+}
+
+struct StyledToken {
+    text: String
+    style: Style
+    width: uint
+    is_space: bool
+}
+
+fn wrap_styled_line(line: Line, max_width: uint, out: Array[Line], max_lines: uint) {
+    if line.spans.length == 0 {
+        out.append(Line { style: line.style, alignment: line.alignment })
+        return
+    }
+    if line.width() <= max_width {
+        out.append(line)
+        return
+    }
+
+    // Tokenize into styled space runs and styled word segments
+    let tokens = Array[StyledToken].new()
+    each line.spans as sp {
+        let len = sp.text.bytes
+        let pos: uint = 0
+        while pos < len {
+            let start = pos
+            let is_sp = sp.text[pos] == ' '
+            if is_sp {
+                while pos < len && sp.text[pos] == ' ' : pos++
+            } else {
+                while pos < len && sp.text[pos] != ' ' : pos++
+            }
+            let seg = sp.text.range(start, pos - start)
+            tokens.append(StyledToken {
+                text: seg
+                style: sp.style
+                width: string_width(seg)
+                is_space: is_sp
+            })
+        }
+    }
+
+    let cur_spans = Array[Span].new()
+    let cur_w: uint = 0
+    let ti: uint = 0
+    while ti < tokens.length {
+        if max_lines > 0 && out.length >= max_lines : return
+        let tok = tokens[ti]
+
+        if tok.is_space {
+            // Preserve leading spaces or inline spaces if the next word also fits
+            let next_w: uint = 0
+            let j = ti + 1
+            while j < tokens.length && !tokens[j].is_space {
+                next_w += tokens[j].width
+                j++
+            }
+            if cur_w == 0 || cur_w + tok.width + next_w <= max_width {
+                if cur_w + tok.width <= max_width {
+                    cur_spans.append(Span.styled(tok.text, tok.style))
+                    cur_w += tok.width
+                } else {
+                    let take = max_width - cur_w
+                    if take > 0 {
+                        cur_spans.append(Span.styled(tok.text.range(0, take), tok.style))
+                        cur_w += take
+                    }
+                }
+            } else {
+                // Break line at this space run
+                out.append(Line { spans: cur_spans, style: line.style, alignment: line.alignment })
+                cur_spans = Array[Span].new()
+                cur_w = 0
+            }
+            ti++
+            continue
+        }
+
+        // Gather contiguous non-space tokens forming one logical word across span boundaries
+        let word_end = ti
+        let word_w: uint = 0
+        while word_end < tokens.length && !tokens[word_end].is_space {
+            word_w += tokens[word_end].width
+            word_end++
+        }
+
+        if cur_w > 0 && cur_w + word_w > max_width {
+            out.append(Line { spans: cur_spans, style: line.style, alignment: line.alignment })
+            cur_spans = Array[Span].new()
+            cur_w = 0
+            if max_lines > 0 && out.length >= max_lines : return
+        }
+
+        if cur_w + word_w <= max_width {
+            let k = ti
+            while k < word_end {
+                cur_spans.append(Span.styled(tokens[k].text, tokens[k].style))
+                k++
+            }
+            cur_w += word_w
+        } else {
+            // Hard-break the styled word across lines
+            let k = ti
+            while k < word_end {
+                let seg = tokens[k]
+                let pos: uint = 0
+                let slen = seg.text.bytes
+                let chunk = ByteBuffer.new(slen)
+                while pos < slen {
+                    let cp, n = utf8_decode_bytes(seg.text, pos)
+                    if n == 0 : break
+                    let cw = char_width(cp)
+                    let next_pos = pos + n
+                    while next_pos < slen {
+                        let ncp, nn = utf8_decode_bytes(seg.text, next_pos)
+                        if nn == 0 : break
+                        if char_width(ncp) != 0 || is_unsafe_control(ncp) : break
+                        next_pos += nn
+                    }
+                    if cur_w > 0 && cur_w + cw > max_width {
+                        if chunk.length > 0 {
+                            cur_spans.append(Span.styled(chunk.to_string(), seg.style))
+                            chunk.clear()
+                        }
+                        out.append(Line { spans: cur_spans, style: line.style, alignment: line.alignment })
+                        cur_spans = Array[Span].new()
+                        cur_w = 0
+                        if max_lines > 0 && out.length >= max_lines : return
+                    }
+                    chunk.write(seg.text.view(pos, next_pos - pos))
+                    cur_w += cw
+                    pos = next_pos
+                }
+                if chunk.length > 0 {
+                    cur_spans.append(Span.styled(chunk.into_string(), seg.style))
+                }
+                k++
+            }
+        }
+        ti = word_end
+    }
+
+    if (cur_spans.length > 0 || out.length == 0) && (max_lines == 0 || out.length < max_lines) {
+        out.append(Line { spans: cur_spans, style: line.style, alignment: line.alignment })
     }
 }
 
-/// Selectable scrollable list widget with highlight styling and automatic viewport tracking.
+/// Selectable scrollable list widget with plain or rich-text items, highlight styling,
+/// and automatic viewport tracking.
 + class List is Widget {
-    /// Display items.
+    /// Plain-text display items (ignored when `rich_items` is non-empty).
     + items: Array[String] (.{})
+    /// Optional rich-text `Line` items (takes precedence over `items` when non-empty).
+    + rich_items: Array[Line] (.{})
     /// Currently selected item index, or `null` for no selection.
     + selected: ?uint (null)
     /// First visible item index (automatically updated during `render()` to keep `selected` visible).
@@ -356,38 +796,46 @@ fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder
     /// Optional surrounding `Block`.
     + block: ?Block (null)
 
-    /// Creates a `List` containing `items`.
+    /// Creates a `List` containing plain-text `items`.
     + static fn new(items: Array[String]) List {
         return List { items: items }
     }
 
+    /// Creates a `List` containing rich-text styled `Line` items.
+    + static fn from_lines(items: Array[Line]) List {
+        return List { rich_items: items }
+    }
+
+    fn item_count() uint {
+        return this.rich_items.length > 0 ? this.rich_items.length : this.items.length
+    }
+
     /// Sets the selected item index (clamped to valid bounds when non-null).
     + fn select(index: ?uint) {
-        if !isset(index) {
+        let count = this.item_count()
+        if !isset(index) || count == 0 {
             this.selected = null
             return
         }
-        if this.items.length == 0 {
-            this.selected = null
-            return
-        }
-        this.selected = index >= this.items.length ? this.items.length - 1 : index
+        this.selected = index >= count ? count - 1 : index
     }
 
     /// Moves selection down by one item (clamped to the last item).
     + fn select_next() {
-        if this.items.length == 0 : return
+        let count = this.item_count()
+        if count == 0 : return
         let cur = this.selected
         if !isset(cur) {
             this.selected = 0
-        } else if cur + 1 < this.items.length {
+        } else if cur + 1 < count {
             this.selected = cur + 1
         }
     }
 
     /// Moves selection up by one item (clamped to 0).
     + fn select_prev() {
-        if this.items.length == 0 : return
+        let count = this.item_count()
+        if count == 0 : return
         let cur = this.selected
         if !isset(cur) {
             this.selected = 0
@@ -398,12 +846,13 @@ fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder
 
     /// Selects the first item.
     + fn select_first() {
-        if this.items.length > 0 : this.selected = 0
+        if this.item_count() > 0 : this.selected = 0
     }
 
     /// Selects the last item.
     + fn select_last() {
-        if this.items.length > 0 : this.selected = this.items.length - 1
+        let count = this.item_count()
+        if count > 0 : this.selected = count - 1
     }
 
     /// Renders the visible slice of the list into `buf`.
@@ -420,7 +869,8 @@ fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder
             buf.fill(inner, " ", this.style)
         }
 
-        let count = this.items.length
+        let use_rich = this.rich_items.length > 0
+        let count = use_rich ? this.rich_items.length : this.items.length
         if count == 0 : return
 
         let sel = this.selected
@@ -459,14 +909,18 @@ fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder
                 text_x = inner.x + sym_w
                 text_w = inner.width - sym_w
             }
-            buf.set_string_clipped(text_x, y, text_w, this.items[idx], row_style)
+            if use_rich {
+                buf.set_line_clipped(text_x, y, text_w, this.rich_items[idx], row_style)
+            } else {
+                buf.set_string_clipped(text_x, y, text_w, this.items[idx], row_style)
+            }
             row++
         }
     }
 }
 
-/// Tabular data widget with column headers, `Constraint` column widths, row selection,
-/// and automatic vertical scrolling.
+/// Tabular data widget with column headers, `Constraint` column widths, per-column alignment,
+/// row selection, and automatic vertical scrolling.
 + class Table is Widget {
     /// Optional column header labels.
     + headers: Array[String] (.{})
@@ -474,6 +928,8 @@ fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder
     + rows: Array[Array[String]] (.{})
     /// Sizing constraints for each column (defaults to equal `Constraint.fill(1)` if empty).
     + widths: Array[Constraint] (.{})
+    /// Optional per-column horizontal alignment (defaults to `Alignment.left` for unspecified columns).
+    + column_alignments: Array[Alignment] (.{})
     /// Columns of spacing between adjacent table columns.
     + column_spacing: uint (1)
     /// Currently selected row index, or `null` for no selection.
@@ -514,6 +970,21 @@ fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder
         let cur = this.selected
         if !isset(cur) : this.selected = 0
         else if cur > 0 : this.selected = cur - 1
+    }
+
+    /// Selects the first row.
+    + fn select_first() {
+        if this.rows.length > 0 : this.selected = 0
+    }
+
+    /// Selects the last row.
+    + fn select_last() {
+        if this.rows.length > 0 : this.selected = this.rows.length - 1
+    }
+
+    fn alignment_for(col: uint) Alignment {
+        if col < this.column_alignments.length : return this.column_alignments[col]
+        return .left
     }
 
     /// Renders the table headers and visible rows into `buf`.
@@ -560,7 +1031,10 @@ fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder
             let c: uint = 0
             while c < col_rects.length && c < this.headers.length {
                 let cr = col_rects[c]
-                buf.set_string_clipped(cr.x, cur_y, cr.width, this.headers[c], hstyle)
+                let htext = this.headers[c]
+                let align = this.alignment_for(c)
+                let hx = aligned_x(cr.x, cr.width, string_width(htext), align)
+                buf.set_string_clipped(hx, cur_y, cr.width, htext, hstyle)
                 c++
             }
             cur_y++
@@ -603,7 +1077,10 @@ fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder
             let c: uint = 0
             while c < col_rects.length && c < row_cells.length {
                 let cr = col_rects[c]
-                buf.set_string_clipped(cr.x, y, cr.width, row_cells[c], rstyle)
+                let ctext = row_cells[c]
+                let align = this.alignment_for(c)
+                let cx = aligned_x(cr.x, cr.width, string_width(ctext), align)
+                buf.set_string_clipped(cx, y, cr.width, ctext, rstyle)
                 c++
             }
             r++
@@ -613,7 +1090,7 @@ fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder
 
 /// Progress bar / gauge widget with smooth Unicode 1/8th-cell block fill (`▏▎▍▌▋▊▉█`).
 + class Gauge is Widget {
-    /// Fill ratio in `[0.0, 1.0]`.
+    /// Fill ratio in `[0.0, 1.0]` (`NaN` and out-of-range values are clamped safely).
     + ratio: f64 (0.0)
     /// Custom centered label; when empty and `show_percent` is true, renders `"{pct}%"`.
     + label: String ("")
@@ -648,16 +1125,17 @@ fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder
         }
         if inner.is_empty() : return
 
+        // Guard against NaN (r != r) as well as -Inf / +Inf / out-of-range values
         let r = this.ratio
-        if r < 0.0 : r = 0.0
+        if r != r || r < 0.0 : r = 0.0
         if r > 1.0 : r = 1.0
 
         let filled_style = this.style.patch(this.gauge_style)
         let unfilled_style = this.style
         buf.fill(inner, " ", unfilled_style)
 
-        // Compute total 1/8th-cell steps filled
-        let total_eighths = (r * (inner.width * 8).to(f64) + 0.5).to(uint)
+        // Compute total 1/8th-cell steps filled without integer overflow
+        let total_eighths = (r * inner.width.to(f64) * 8.0 + 0.5).to(uint)
         let full_cols = total_eighths / 8
         let frac = total_eighths % 8
         if full_cols > inner.width {
@@ -694,16 +1172,30 @@ fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder
             let pos: uint = 0
             let col = lx
             let x_end = inner.right()
-            while pos < lbl.bytes && col < x_end {
-                let cp, n = utf8_decode_at(lbl, pos)
+            let llen = lbl.bytes
+            while pos < llen && col < x_end {
+                let cp, n = utf8_decode_bytes(lbl, pos)
                 if n == 0 : break
+                if is_unsafe_control(cp) {
+                    pos += n
+                    continue
+                }
                 let cw = char_width(cp)
                 if cw == 0 {
                     pos += n
                     continue
                 }
                 if col + cw > x_end : break
-                let ch = lbl.range(pos, n)
+                let next_pos = pos + n
+                while next_pos < llen {
+                    let ncp, nn = utf8_decode_bytes(lbl, next_pos)
+                    if nn == 0 : break
+                    if char_width(ncp) != 0 || is_unsafe_control(ncp) : break
+                    next_pos += nn
+                }
+                let ch = (next_pos == pos + 1 && lbl[pos] >= 0x20 && lbl[pos] < 0x7f)
+                    ? ascii_char_string(lbl[pos])
+                    : lbl.range(pos, next_pos - pos)
                 let rel = col - inner.x
                 let is_filled = rel < full_cols
                 let lstyle = is_filled
@@ -715,7 +1207,7 @@ fn push_broken_word(word: String, max_width: uint, out: Array[String], remainder
                     : unfilled_style.with_bold()
                 buf.set_cell(col, ly, ch, lstyle)
                 col += cw
-                pos += n
+                pos = next_pos
             }
         }
     }
@@ -735,12 +1227,15 @@ fn fractional_block(eighths: uint) String {
     return " "
 }
 
-/// Horizontal tab bar widget with customizable divider and active tab highlight style.
+/// Horizontal tab bar widget with customizable divider, active tab highlight style,
+/// and automatic overflow scrolling to keep the selected tab visible.
 + class Tabs is Widget {
     /// Tab labels.
     + titles: Array[String] (.{})
     /// Index of the active tab.
     + selected: uint (0)
+    /// First visible tab index (automatically adjusted during `render()` when tabs overflow).
+    + offset: uint (0)
     /// Separator drawn between tabs.
     + divider: String (" │ ")
     /// Style for inactive tabs and dividers.
@@ -755,6 +1250,15 @@ fn fractional_block(eighths: uint) String {
         return Tabs { titles: titles }
     }
 
+    /// Selects tab `index` (clamped to the last tab if out of range).
+    + fn select(index: uint) {
+        if this.titles.length == 0 {
+            this.selected = 0
+            return
+        }
+        this.selected = index >= this.titles.length ? this.titles.length - 1 : index
+    }
+
     /// Selects the next tab (wrapping around).
     + fn select_next() {
         if this.titles.length == 0 : return
@@ -767,7 +1271,8 @@ fn fractional_block(eighths: uint) String {
         this.selected = this.selected == 0 ? this.titles.length - 1 : this.selected - 1
     }
 
-    /// Renders the tab bar into `buf`.
+    /// Renders the tab bar into `buf`, scrolling `offset` automatically if the selected tab
+    /// would overflow the available width.
     + fn render(area: Rect, buf: Buffer) {
         let inner = area
         let blk = this.block
@@ -781,14 +1286,33 @@ fn fractional_block(eighths: uint) String {
             buf.fill(inner, " ", this.style)
         }
 
+        let count = this.titles.length
+        if count == 0 : return
+        if this.selected >= count : this.selected = count - 1
+        if this.offset > this.selected : this.offset = this.selected
+
+        let div_w = string_width(this.divider)
+        // Advance offset until the selected tab fits inside inner.width
+        while this.offset < this.selected {
+            let needed: uint = 0
+            let k = this.offset
+            while k <= this.selected {
+                if k > this.offset : needed = sat_add(needed, div_w)
+                needed = sat_add(needed, string_width(this.titles[k]))
+                k++
+            }
+            if needed <= inner.width : break
+            this.offset++
+        }
+
         let x = inner.x
         let y = inner.y
         let x_end = inner.right()
         let active_style = this.style.patch(this.highlight_style)
 
-        let i: uint = 0
-        while i < this.titles.length && x < x_end {
-            if i > 0 && this.divider.bytes > 0 {
+        let i = this.offset
+        while i < count && x < x_end {
+            if i > this.offset && this.divider.bytes > 0 {
                 let wrote = buf.set_string_clipped(x, y, x_end - x, this.divider, this.style)
                 x += wrote
                 if x >= x_end : break
@@ -801,8 +1325,9 @@ fn fractional_block(eighths: uint) String {
     }
 }
 
-/// Editable single-line UTF-8 text input widget with cursor navigation, horizontal scrolling,
-/// placeholder text, and built-in key and paste handlers.
+/// Editable single-line UTF-8 text input widget with cursor navigation, word navigation,
+/// horizontal scrolling, optional password masking, max length limit, placeholder text,
+/// and built-in key and paste handlers.
 + class TextInput is Widget {
     /// Current UTF-8 text content.
     + value: String ("")
@@ -812,6 +1337,10 @@ fn fractional_block(eighths: uint) String {
     + scroll: uint (0)
     /// Placeholder text displayed when `value` is empty.
     + placeholder: String ("")
+    /// Optional password masking symbol (e.g. `"*"` or `"•"`); `null` renders actual characters.
+    + mask: ?String (null)
+    /// Optional maximum length in Unicode codepoints (`0` means unlimited).
+    + max_length: uint (0)
     /// Whether the input is focused and should display its cursor.
     + focused: bool (true)
     /// Base text style.
@@ -828,10 +1357,17 @@ fn fractional_block(eighths: uint) String {
         return TextInput { placeholder: placeholder }
     }
 
-    /// Replaces the text content and moves the cursor to the end.
+    /// Replaces the text content (clamped to `max_length` if set) and moves the cursor to the end.
     + fn set_value(text: String) {
-        this.value = text
-        this.cursor = count_codepoints(text)
+        let clamped = text
+        let count = count_codepoints(clamped)
+        if this.max_length > 0 && count > this.max_length {
+            let end_b = byte_offset_for_char(clamped, this.max_length)
+            clamped = clamped.range(0, end_b)
+            count = this.max_length
+        }
+        this.value = clamped
+        this.cursor = count
     }
 
     /// Clears the text content and resets cursor and scroll to 0.
@@ -841,12 +1377,28 @@ fn fractional_block(eighths: uint) String {
         this.scroll = 0
     }
 
-    /// Handles a `KeyEvent` (typing, Backspace, Delete, Left/Right, Home/End, Ctrl+A/E/U/K/W).
+    /// Handles a `KeyEvent` (typing, Backspace, Delete, Left/Right, Ctrl+Left/Ctrl+Right,
+    /// Alt+B/Alt+F, Home/End, Ctrl+A/E/U/K/W).
     ///
     /// Returns `true` if the event was handled.
     + fn handle_key(ev: KeyEvent) bool {
         let count = count_codepoints(this.value)
         if this.cursor > count : this.cursor = count
+
+        // Word navigation: Ctrl+Left / Alt+B and Ctrl+Right / Alt+F
+        if (ev.key == .left && ev.modifiers.ctrl) || (ev.key == .char && ev.modifiers.alt && !ev.modifiers.ctrl && (ev.codepoint == 'b' || ev.codepoint == 'B')) {
+            if this.cursor > 0 {
+                let target, _ = prev_word_boundary(this.value, this.cursor)
+                this.cursor = target
+            }
+            return true
+        }
+        if (ev.key == .right && ev.modifiers.ctrl) || (ev.key == .char && ev.modifiers.alt && !ev.modifiers.ctrl && (ev.codepoint == 'f' || ev.codepoint == 'F')) {
+            if this.cursor < count {
+                this.cursor = next_word_boundary(this.value, this.cursor, count)
+            }
+            return true
+        }
 
         if ev.key == .left {
             if this.cursor > 0 : this.cursor--
@@ -894,10 +1446,8 @@ fn fractional_block(eighths: uint) String {
         }
         if ev.is_ctrl('w') {
             if this.cursor > 0 {
-                let target = this.cursor
-                while target > 0 && char_at_index(this.value, target - 1) == ' ' : target--
-                while target > 0 && char_at_index(this.value, target - 1) != ' ' : target--
-                let start_b = byte_offset_for_char(this.value, target)
+                // O(n) backward UTF-8 word scan
+                let target, start_b = prev_word_boundary(this.value, this.cursor)
                 let end_b = byte_offset_for_char(this.value, this.cursor)
                 this.value = this.value.range(0, start_b) + this.value.range(end_b, this.value.bytes - end_b)
                 this.cursor = target
@@ -905,31 +1455,66 @@ fn fractional_block(eighths: uint) String {
             return true
         }
         if ev.key == .char && !ev.modifiers.ctrl && !ev.modifiers.alt && ev.text.bytes > 0 {
+            let add_count = count_codepoints(ev.text)
+            if this.max_length > 0 {
+                if count >= this.max_length : return true
+                let room = this.max_length - count
+                if add_count > room : return true
+            }
             let pos_b = byte_offset_for_char(this.value, this.cursor)
             this.value = this.value.range(0, pos_b) + ev.text + this.value.range(pos_b, this.value.bytes - pos_b)
-            this.cursor += count_codepoints(ev.text)
+            this.cursor += add_count
             return true
         }
         return false
     }
 
-    /// Inserts pasted text at the cursor, replacing line breaks with spaces.
+    /// Inserts pasted text at the cursor, collapsing CRLF/CR/LF/TAB into single spaces,
+    /// stripping other control characters (including ESC), and respecting `max_length`.
     + fn handle_paste(ev: PasteEvent) {
         if ev.text.bytes == 0 : return
         let clean = ByteBuffer.new(ev.text.bytes)
-        let i: uint = 0
-        while i < ev.text.bytes {
-            let b = ev.text[i]
-            if b == '\r' || b == '\n' : clean.write_byte(' ')
-            else : clean.write_byte(b)
-            i++
+        let tmp = [u8]{ 0 x 4 }
+        let pos: uint = 0
+        let len = ev.text.bytes
+        while pos < len {
+            let b = ev.text[pos]
+            if b == '\r' {
+                clean.write_byte(' ')
+                if pos + 1 < len && ev.text[pos + 1] == '\n' : pos += 2
+                else : pos++
+                continue
+            }
+            if b == '\n' || b == '\t' {
+                clean.write_byte(' ')
+                pos++
+                continue
+            }
+            let cp, n = utf8_decode_bytes(ev.text, pos)
+            if n == 0 : break
+            pos += n
+            if is_unsafe_control(cp) : continue
+            let enc = utf8_encode_in(cp, tmp)
+            if enc > 0 : clean.write(tmp.view(0, enc))
         }
+        if clean.length == 0 : return
+
         let inserted = clean.into_string()
         let count = count_codepoints(this.value)
         if this.cursor > count : this.cursor = count
+        let add_count = count_codepoints(inserted)
+        if this.max_length > 0 {
+            if count >= this.max_length : return
+            let room = this.max_length - count
+            if add_count > room {
+                let cut_b = byte_offset_for_char(inserted, room)
+                inserted = inserted.range(0, cut_b)
+                add_count = room
+            }
+        }
         let pos_b = byte_offset_for_char(this.value, this.cursor)
         this.value = this.value.range(0, pos_b) + inserted + this.value.range(pos_b, this.value.bytes - pos_b)
-        this.cursor += count_codepoints(inserted)
+        this.cursor += add_count
     }
 
     /// Returns the screen coordinates `(x, y)` of the input cursor within `area`, suitable for
@@ -945,11 +1530,25 @@ fn fractional_block(eighths: uint) String {
     }
 
     fn cursor_display_col() uint {
+        let m = this.mask
+        if isset(m) && m.bytes > 0 {
+            return sat_mul(this.cursor, symbol_width(m))
+        }
         let b_end = byte_offset_for_char(this.value, this.cursor)
-        return string_width(this.value.range(0, b_end))
+        return bytes_width(this.value.view(0, b_end))
     }
 
-    /// Renders the input value (or placeholder) and cursor highlight into `buf`.
+    fn char_width_at_cursor() uint {
+        let m = this.mask
+        if isset(m) && m.bytes > 0 : return symbol_width(m)
+        let b_pos = byte_offset_for_char(this.value, this.cursor)
+        if b_pos >= this.value.bytes : return 1
+        let cp, _ = utf8_decode_bytes(this.value, b_pos)
+        let w = char_width(cp)
+        return w == 0 ? 1 : w
+    }
+
+    /// Renders the input value (or masked characters / placeholder) and cursor highlight into `buf`.
     + fn render(area: Rect, buf: Buffer) {
         let inner = area
         let blk = this.block
@@ -964,12 +1563,14 @@ fn fractional_block(eighths: uint) String {
         let count = count_codepoints(this.value)
         if this.cursor > count : this.cursor = count
         let cursor_col = this.cursor_display_col()
+        let cur_cw = this.char_width_at_cursor()
+        if cur_cw > inner.width : cur_cw = inner.width
 
-        // Keep cursor visible within inner.width
+        // Keep cursor (including full width of a wide character under cursor) visible within inner.width
         if cursor_col < this.scroll {
             this.scroll = cursor_col
-        } else if cursor_col >= this.scroll + inner.width {
-            this.scroll = cursor_col - inner.width + 1
+        } else if cursor_col + cur_cw > this.scroll + inner.width {
+            this.scroll = cursor_col + cur_cw - inner.width
         }
 
         let y = inner.y
@@ -977,24 +1578,76 @@ fn fractional_block(eighths: uint) String {
             let pstyle = this.style.patch(this.placeholder_style)
             buf.set_string_clipped(inner.x, y, inner.width, this.placeholder, pstyle)
         } else {
-            let col: uint = 0
-            let pos: uint = 0
-            let len = this.value.bytes
-            while pos < len {
-                let cp, n = utf8_decode_at(this.value, pos)
-                if n == 0 : break
-                let cw = char_width(cp)
-                if cw == 0 {
-                    pos += n
-                    continue
+            let m = this.mask
+            if isset(m) && m.bytes > 0 {
+                let mask_sym = sanitize_symbol(m)
+                let mw = symbol_width(mask_sym)
+                let col: uint = 0
+                let i: uint = 0
+                while i < count {
+                    if col + mw <= this.scroll {
+                        col += mw
+                        i++
+                        continue
+                    }
+                    if col < this.scroll {
+                        buf.set_cell(inner.x, y, " ", this.style)
+                        col += mw
+                        i++
+                        continue
+                    }
+                    let screen_col = col - this.scroll
+                    if screen_col + mw > inner.width : break
+                    buf.set_cell(inner.x + screen_col, y, mask_sym, this.style)
+                    col += mw
+                    i++
                 }
-                if col >= this.scroll {
+            } else {
+                let col: uint = 0
+                let pos: uint = 0
+                let len = this.value.bytes
+                while pos < len {
+                    let cp, n = utf8_decode_bytes(this.value, pos)
+                    if n == 0 : break
+                    if is_unsafe_control(cp) {
+                        pos += n
+                        continue
+                    }
+                    let cw = char_width(cp)
+                    if cw == 0 {
+                        pos += n
+                        continue
+                    }
+                    // Attach trailing combining marks to this grapheme cell
+                    let next_pos = pos + n
+                    while next_pos < len {
+                        let ncp, nn = utf8_decode_bytes(this.value, next_pos)
+                        if nn == 0 : break
+                        if char_width(ncp) != 0 || is_unsafe_control(ncp) : break
+                        next_pos += nn
+                    }
+
+                    if col + cw <= this.scroll {
+                        col += cw
+                        pos = next_pos
+                        continue
+                    }
+                    if col < this.scroll {
+                        // Wide char straddling left scroll edge: emit spacer cell so alignment holds
+                        buf.set_cell(inner.x, y, " ", this.style)
+                        col += cw
+                        pos = next_pos
+                        continue
+                    }
                     let screen_col = col - this.scroll
                     if screen_col + cw > inner.width : break
-                    buf.set_cell(inner.x + screen_col, y, this.value.range(pos, n), this.style)
+                    let sym = (next_pos == pos + 1 && this.value[pos] >= 0x20 && this.value[pos] < 0x7f)
+                        ? ascii_char_string(this.value[pos])
+                        : this.value.range(pos, next_pos - pos)
+                    buf.set_cell(inner.x + screen_col, y, sym, this.style)
+                    col += cw
+                    pos = next_pos
                 }
-                col += cw
-                pos += n
             }
         }
 
@@ -1013,12 +1666,65 @@ fn fractional_block(eighths: uint) String {
     }
 }
 
+// O(n) backward UTF-8 word boundary lookup: skips trailing spaces, then skips non-spaces.
+// Returns (new_char_index, byte_offset).
+fn prev_word_boundary(s: String, cursor: uint) (uint, uint) {
+    let b = byte_offset_for_char(s, cursor)
+    let target = cursor
+    // Skip spaces immediately before cursor
+    while target > 0 && b > 0 {
+        let prev_b = prev_utf8_offset(s, b)
+        let cp, _ = utf8_decode_bytes(s, prev_b)
+        if cp != ' ' : break
+        b = prev_b
+        target--
+    }
+    // Skip non-space word characters
+    while target > 0 && b > 0 {
+        let prev_b = prev_utf8_offset(s, b)
+        let cp, _ = utf8_decode_bytes(s, prev_b)
+        if cp == ' ' : break
+        b = prev_b
+        target--
+    }
+    return (target, b)
+}
+
+// O(n) forward UTF-8 word boundary lookup: skips spaces, then skips non-spaces.
+fn next_word_boundary(s: String, cursor: uint, total_chars: uint) uint {
+    let b = byte_offset_for_char(s, cursor)
+    let len = s.bytes
+    let target = cursor
+    // Skip leading spaces at cursor
+    while target < total_chars && b < len {
+        let cp, n = utf8_decode_bytes(s, b)
+        if n == 0 || cp != ' ' : break
+        b += n
+        target++
+    }
+    // Skip non-space word characters
+    while target < total_chars && b < len {
+        let cp, n = utf8_decode_bytes(s, b)
+        if n == 0 || cp == ' ' : break
+        b += n
+        target++
+    }
+    return target
+}
+
+fn prev_utf8_offset(s: String, offset: uint) uint {
+    if offset == 0 : return 0
+    let p = offset - 1
+    while p > 0 && (s[p] & 0xc0) == 0x80 : p--
+    return p
+}
+
 fn count_codepoints(s: String) uint {
     let count: uint = 0
     let pos: uint = 0
     let len = s.bytes
     while pos < len {
-        let _, n = utf8_decode_at(s, pos)
+        let _, n = utf8_decode_bytes(s, pos)
         if n == 0 : break
         count++
         pos += n
@@ -1031,16 +1737,10 @@ fn byte_offset_for_char(s: String, char_index: uint) uint {
     let pos: uint = 0
     let len = s.bytes
     while pos < len && idx < char_index {
-        let _, n = utf8_decode_at(s, pos)
+        let _, n = utf8_decode_bytes(s, pos)
         if n == 0 : break
         pos += n
         idx++
     }
     return pos
-}
-
-fn char_at_index(s: String, char_index: uint) u32 {
-    let off = byte_offset_for_char(s, char_index)
-    let cp, _ = utf8_decode_at(s, off)
-    return cp
 }

@@ -208,3 +208,286 @@ test "Style builders do not mutate original style and adjacent diff skips cursor
     }) ! { assert(false) return }
     assert(backend.take_output() == "\x1b[1;3H\x1b[1mA\x1b[0m")
 }
+
+
+test "UTF-8 decoding/encoding edge cases, surrogates, and zero-copy slice APIs" {
+    // Reject UTF-16 surrogates and out-of-range codepoints in utf8_encode & utf8_encode_in
+    assert(tui.utf8_encode(0xd800) == "\u{fffd}")
+    assert(tui.utf8_encode(0xdfff) == "\u{fffd}")
+    assert(tui.utf8_encode(0x110000) == "\u{fffd}")
+
+    let small = [u8]{ 0 x 2 }
+    assert(tui.utf8_encode_in(0x1f680, small) == 0)
+
+    let buf4 = [u8]{ 0 x 4 }
+    let n1 = tui.utf8_encode_in('A', buf4)
+    assert(n1 == 1 && buf4[0] == 'A')
+    let n3 = tui.utf8_encode_in(0xd800, buf4)
+    assert(n3 == 3 && buf4[0] == 0xef && buf4[1] == 0xbf && buf4[2] == 0xbd)
+    let n4 = tui.utf8_encode_in(0x1f680, buf4)
+    assert(n4 == 4)
+    let cp4, dec4 = tui.utf8_decode_bytes(buf4.view(0, n4), 0)
+    assert(cp4 == 0x1f680 && dec4 == 4)
+
+    // Overlong UTF-8, surrogate UTF-8, truncated UTF-8, and stray continuation bytes decode to U+FFFD
+    let overlong = [u8]{ 0xc0, 0xaf }
+    let ocp, on = tui.utf8_decode_bytes(overlong, 0)
+    assert(ocp == 0xfffd && on == 1)
+
+    let surr = [u8]{ 0xed, 0xa0, 0x80 }
+    let scp, sn = tui.utf8_decode_bytes(surr, 0)
+    assert(scp == 0xfffd && sn == 1)
+
+    let trunc = [u8]{ 0xf0, 0x9f }
+    let tcp, tn = tui.utf8_decode_bytes(trunc, 0)
+    assert(tcp == 0xfffd && tn == 1)
+
+    let cont = [u8]{ 0x80 }
+    let ccp, cn = tui.utf8_decode_bytes(cont, 0)
+    assert(ccp == 0xfffd && cn == 1)
+
+    // Zero-copy bytes_width
+    assert(tui.bytes_width("abc") == 3)
+    assert(tui.bytes_width("中文a") == 5)
+    assert(tui.bytes_width("e\u{0301}") == 1)
+    assert(tui.bytes_width("\x1b[31m") == 4) // ESC has width 0, "[31m" has width 4
+}
+
+test "Buffer sanitizes ESC, C0, DEL, and C1 control characters" {
+    let buf = tui.Buffer.new(12, 2)
+    let st = tui.Style.default()
+
+    // Direct set_cell with ESC or control injection must strip control bytes
+    buf.set_cell(0, 0, "\x1b", st)
+    let c0 = buf.get(0, 0) ?! { assert(false) return }
+    assert(c0.symbol == " ")
+
+    buf.set_cell(1, 0, "\x1b[31mX", st)
+    let c1 = buf.get(1, 0) ?! { assert(false) return }
+    assert(!c1.symbol.contains("\x1b"))
+    assert(c1.symbol == "[31mX")
+
+    // DEL (0x7f) and 8-bit CSI (U+009B = 0xC2 0x9B) must NOT attach as combining marks
+    let payload = "A\x7fB\u{009b}C\x1bD"
+    let cols = buf.set_bytes_clipped(0, 1, 12, payload, st)
+    assert(cols == 4)
+    let r1 = buf.row_text(1)
+    assert(r1.starts_with("ABCD"))
+    assert(!r1.contains("\x7f") && !r1.contains("\x1b") && !r1.contains("\u{009b}"))
+
+    // Valid combining mark IS attached properly
+    buf.clear()
+    let cw = buf.set_string(0, 0, "e\u{0301}x", st)
+    assert(cw == 2)
+    let ce = buf.get(0, 0) ?! { assert(false) return }
+    assert(ce.symbol == "e\u{0301}")
+}
+
+test "Buffer checked arithmetic, Rect.centered, wide overwrites, and helper methods" {
+    // Overflow-safe Rect methods
+    let huge = tui.Rect.new(uint.$max - 5, uint.$max - 5, 100, 100)
+    assert(huge.right() == uint.$max)
+    assert(huge.bottom() == uint.$max)
+    let huge_area = tui.Rect.new(0, 0, uint.$max, 2)
+    assert(huge_area.area() == uint.$max)
+    let inset = tui.Rect.new(0, 0, 10, 10).inner_margins(uint.$max, 5, 5, uint.$max)
+    assert(inset.is_empty())
+
+    // Rect.centered
+    let screen = tui.Rect.new(0, 0, 80, 24)
+    assert(screen.centered(20, 10) == tui.Rect.new(30, 7, 20, 10))
+    assert(screen.centered(200, 100) == tui.Rect.new(0, 0, 80, 24))
+
+    // Buffer.new with overflowing dimensions is safely bounded without OOM/panic
+    let bounded = tui.Buffer.new(uint.$max, 2)
+    assert(bounded.width * bounded.height <= 4194304)
+    let zero_b = tui.Buffer.new(0, 10)
+    assert(zero_b.width == 0 && !zero_b.in_bounds(0, 0))
+
+    // Wide-char overlapping overwrites: placing a wide char at col 1 over "中文"
+    let b = tui.Buffer.new(6, 2)
+    let st = tui.Style.default()
+    b.set_string(0, 0, "中文", st)
+    // Cells: [0]='中', [1]=skip, [2]='文', [3]=skip
+    b.set_cell(1, 0, "日", st)
+    // [0] cleared to space, [1]='日', [2]=skip, [3] cleared to space!
+    let p0 = b.get(0, 0) ?! { assert(false) return }
+    let p1 = b.get(1, 0) ?! { assert(false) return }
+    let p2 = b.get(2, 0) ?! { assert(false) return }
+    let p3 = b.get(3, 0) ?! { assert(false) return }
+    assert(p0.symbol == " " && !p0.skip)
+    assert(p1.symbol == "日" && !p1.skip)
+    assert(p2.skip)
+    assert(p3.symbol == " " && !p3.skip)
+
+    // set_style, fill, clear_rect, copy_from, write_row_text, to_plain_string, resize
+    b.fill(tui.Rect.new(0, 1, 4, 1), "#", st)
+    b.set_style(tui.Rect.new(1, 1, 2, 1), tui.Style.default().with_bold())
+    let s1 = b.get(1, 1) ?! { assert(false) return }
+    let s0 = b.get(0, 1) ?! { assert(false) return }
+    assert(s1.style.bold && !s0.style.bold)
+    b.clear_rect(tui.Rect.new(2, 1, 2, 1))
+    assert(b.row_text(1) == "##    ")
+
+    let copy = tui.Buffer.new(1, 1)
+    copy.copy_from(b)
+    assert(copy.width == 6 && copy.height == 2)
+    assert(copy.to_plain_string() == b.to_plain_string())
+
+    let row_out = ByteBuffer.new(16)
+    copy.write_row_text(1, row_out)
+    assert(row_out.to_string() == "##    ")
+
+    copy.resize(3, 1)
+    assert(copy.width == 3 && copy.height == 1 && copy.row_text(0) == "   ")
+}
+
+test "Rich-text Span/Line rendering and io.Writer streaming APIs" {
+    let buf = tui.Buffer.new(12, 2)
+    let line = tui.Line.new()
+        .push("ERR ", tui.Style.default().with_fg(tui.Color.red()).with_bold())
+        .push("ok", tui.Style.default().with_fg(tui.Color.green()))
+    assert(line.width() == 6)
+    assert(line.to_plain_string() == "ERR ok")
+
+    let w = buf.set_line(0, 0, line)
+    assert(w == 6)
+    assert(buf.row_text(0).starts_with("ERR ok"))
+    let c0 = buf.get(0, 0) ?! { assert(false) return }
+    let c4 = buf.get(4, 0) ?! { assert(false) return }
+    assert(c0.style.fg == tui.Color.red() && c0.style.bold)
+    assert(c4.style.fg == tui.Color.green() && !c4.style.bold)
+
+    // Scrolled line with wide char straddling scroll_x=1
+    let cjk_line = tui.Line.raw("中文AB")
+    buf.set_line_scrolled(0, 1, 6, 1, cjk_line)
+    assert(buf.row_text(1).starts_with(" 文AB"))
+
+    // Style.to_sgr, write_sgr_into, write_sgr_diff_into, Buffer.diff_to_ansi_into
+    let st = tui.Style.default().with_fg(tui.Color.cyan()).with_bold()
+    assert(st.to_sgr() == "\x1b[0;1;36m")
+
+    let wbuf = ByteBuffer.new(64)
+    st.write_sgr_into(wbuf) ! { assert(false) return }
+    assert(wbuf.to_string() == "\x1b[0;1;36m")
+
+    wbuf.clear()
+    tui.Style.default().write_sgr_diff_into(st, wbuf) ! { assert(false) return }
+    assert(wbuf.to_string() == "\x1b[0m")
+
+    let prev = tui.Buffer.new(12, 2)
+    let diff_out = ByteBuffer.new(128)
+    buf.diff_to_ansi_into(prev, diff_out, false) ! { assert(false) return }
+    assert(diff_out.to_string().contains("ERR"))
+    assert(diff_out.to_string().contains("ok"))
+}
+
+test "Color.from_hex, ColorProfile detection, and color downgrading" {
+    let c1 = tui.Color.from_hex("#ff8040") ?! { assert(false) return }
+    assert(c1 == tui.Color.rgb(255, 128, 64))
+    let c2 = tui.Color.from_hex("0A1b2C") ?! { assert(false) return }
+    assert(c2 == tui.Color.rgb(10, 27, 44))
+    let c3 = tui.Color.from_hex("#f0a") ?! { assert(false) return }
+    assert(c3 == tui.Color.rgb(255, 0, 170))
+    assert(!isset(tui.Color.from_hex("")))
+    assert(!isset(tui.Color.from_hex("#12345")))
+    assert(!isset(tui.Color.from_hex("#gggggg")))
+
+    // Pure environment detection
+    assert(tui.detect_color_profile_from("1", "truecolor", "xterm-256color") == .no_color)
+    assert(tui.detect_color_profile_from("", "truecolor", "xterm") == .truecolor)
+    assert(tui.detect_color_profile_from("", "24bit", "screen") == .truecolor)
+    assert(tui.detect_color_profile_from("", "", "dumb") == .no_color)
+    assert(tui.detect_color_profile_from("", "", "xterm-256color") == .ansi256)
+    assert(tui.detect_color_profile_from("", "", "xterm-kitty") == .truecolor)
+    assert(tui.detect_color_profile_from("", "", "vt100") == .ansi16)
+
+    // Downgrading
+    let rgb = tui.Color.rgb(255, 0, 0)
+    assert(rgb.downgrade(.no_color).is_reset())
+    let d256 = rgb.downgrade(.ansi256)
+    assert(d256.kind == .indexed && d256.index == 196)
+    let d16 = rgb.downgrade(.ansi16)
+    assert(d16.kind == .ansi && d16.index == 9)
+
+    // Terminal drawing with no_color profile strips color codes while preserving bold
+    let backend = tui.TestBackend.new(8, 1)
+    let term = tui.Terminal.new(backend)
+    term.color_profile = .no_color
+    term.draw(fn(f: tui.Frame) {
+        f.buffer.set_string(0, 0, "Hi", tui.Style.default().with_fg(rgb).with_bold())
+    }) ! { assert(false) return }
+    let ansi_out = backend.take_output()
+    assert(ansi_out.contains("\x1b[1m"))
+    assert(!ansi_out.contains("38;2;"))
+}
+
+test "Terminal synchronized output, title, cursor shape, suspend/resume, and inline cursor hiding" {
+    let backend = tui.TestBackend.new(20, 4)
+    let term = tui.Terminal.new(backend)
+
+    // Synchronized output wraps non-empty frames and skips empty frames
+    term.enable_synchronized_output()
+    term.draw(fn(f: tui.Frame) {
+        f.buffer.set_string(0, 0, "Frame1", tui.Style.default())
+    }) ! { assert(false) return }
+    let sync1 = backend.take_output()
+    assert(sync1.starts_with("\x1b[?2026h") && sync1.ends_with("\x1b[?2026l"))
+
+    // Identical frame emits 0 bytes even with synchronized output enabled
+    term.draw(fn(f: tui.Frame) {
+        f.buffer.set_string(0, 0, "Frame1", tui.Style.default())
+    }) ! { assert(false) return }
+    assert(backend.take_output() == "")
+
+    // Inline cursor hiding (alt_screen == false): show -> unchanged (no move) -> hide
+    term.disable_synchronized_output()
+    term.draw(fn(f: tui.Frame) {
+        f.buffer.set_string(0, 0, "Frame1", tui.Style.default())
+        f.set_cursor(3, 0)
+    }) ! { assert(false) return }
+    let show_out = backend.take_output()
+    assert(show_out.contains("\x1b[1;4H"))
+
+    // Unchanged frame with same cursor emits 0 bytes (no redundant cursor move)
+    term.draw(fn(f: tui.Frame) {
+        f.buffer.set_string(0, 0, "Frame1", tui.Style.default())
+        f.set_cursor(3, 0)
+    }) ! { assert(false) return }
+    assert(backend.take_output() == "")
+
+    // Next frame omits cursor -> hides cursor even when alt_screen == false!
+    term.draw(fn(f: tui.Frame) {
+        f.buffer.set_string(0, 0, "Frame1", tui.Style.default())
+    }) ! { assert(false) return }
+    assert(backend.take_output() == "\x1b[?25l")
+
+    // set_title strips ESC/BEL control bytes
+    term.set_title("My\x1b]0;Evil\x07App") ! { assert(false) return }
+    let title_out = backend.take_output()
+    assert(title_out == "\x1b]2;My]0;EvilApp\x07")
+
+    // set_cursor_shape + reset on close
+    term.set_cursor_shape(.steady_bar) ! { assert(false) return }
+    assert(backend.take_output() == "\x1b[6 q")
+
+    // setup -> suspend -> resume -> close cycle
+    term.setup(true) ! { assert(false) return }
+    backend.clear_output()
+    assert(backend.raw_mode)
+
+    term.suspend() ! { assert(false) return }
+    assert(!backend.raw_mode)
+    let susp_out = backend.take_output()
+    assert(susp_out.contains("\x1b[?1049l") && susp_out.contains("\x1b[0 q"))
+
+    term.resume() ! { assert(false) return }
+    assert(backend.raw_mode)
+    let res_out = backend.take_output()
+    assert(res_out.contains("\x1b[?1049h") && res_out.contains("\x1b[?1006h"))
+
+    // close() after resume still cleans up properly (closed flag was reset)
+    term.close()
+    assert(!backend.raw_mode)
+    assert(backend.take_output().contains("\x1b[?1049l"))
+}

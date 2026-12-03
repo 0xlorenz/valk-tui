@@ -235,14 +235,26 @@
 /// Incremental ANSI/VT100/xterm/kitty terminal input byte stream parser.
 ///
 /// Feed raw bytes as they arrive from the terminal with `feed()`, then drain complete
-/// events with `next()`. Call `flush_escape()` after a short read timeout to emit a
-/// standalone Escape key press.
+/// events with `next()`, or use `parse_into()` to reuse both parser and output array.
+/// Call `flush_escape()` after a short read timeout to emit a standalone Escape key press.
+///
+/// Includes configurable DoS limits (`max_buffer_bytes`, `max_csi_len`, `max_osc_len`,
+/// `max_paste_bytes`) so malformed or unterminated escape sequences cannot exhaust memory
+/// or cause quadratic rescanning.
 + class EventParser {
     buf: ByteBuffer
     in_paste: bool (false)
     paste_buf: ByteBuffer
+    /// Maximum unread bytes retained in the internal input buffer (default 256 KiB).
+    + max_buffer_bytes: uint (262144)
+    /// Maximum parameter bytes accepted in a single CSI sequence (default 256).
+    + max_csi_len: uint (256)
+    /// Maximum payload bytes accepted in a single skipped OSC/DCS/APC sequence (default 4 KiB).
+    + max_osc_len: uint (4096)
+    /// Maximum bytes retained in a single bracketed paste payload (default 1 MiB).
+    + max_paste_bytes: uint (1048576)
 
-    /// Creates a new empty `EventParser`.
+    /// Creates a new empty `EventParser` with safe default DoS limits.
     + static fn new() EventParser {
         return EventParser {
             buf: ByteBuffer.new(256)
@@ -250,14 +262,30 @@
         }
     }
 
-    /// Appends raw input bytes to the parser buffer.
-    + fn feed(bytes: local &[u8]) {
-        if bytes.length > 0 : this.buf.write(bytes)
+    /// Clears all buffered input and resets bracketed paste state.
+    + fn reset() {
+        this.buf.clear()
+        this.paste_buf.clear()
+        this.in_paste = false
     }
 
-    /// Appends a string of raw input bytes to the parser buffer.
+    /// Appends raw input bytes to the parser buffer, respecting `max_buffer_bytes`.
+    + fn feed(bytes: local &[u8]) {
+        if bytes.length == 0 : return
+        let limit = this.max_buffer_bytes
+        if limit == 0 {
+            this.buf.write(bytes)
+            return
+        }
+        if this.buf.length >= limit : return
+        let room = limit - this.buf.length
+        let take = bytes.length < room ? bytes.length : room
+        if take > 0 : this.buf.write(bytes.view(0, take))
+    }
+
+    /// Appends a string of raw input bytes to the parser buffer, respecting `max_buffer_bytes`.
     + fn feed_string(s: String) {
-        if s.bytes > 0 : this.buf.write(s)
+        if s.bytes > 0 : this.feed(s)
     }
 
     /// Returns whether unread bytes remain in the parser buffer.
@@ -265,11 +293,47 @@
         return this.buf.length > 0
     }
 
+    /// Feeds `bytes` into this parser in bounded chunks and appends all complete decoded
+    /// events into `out`. Preserves incomplete trailing sequences for subsequent calls.
+    + fn parse_into(bytes: local &[u8], out: Array[Event]) {
+        let len = bytes.length
+        let offset: uint = 0
+        let chunk_cap = this.max_buffer_bytes > 0 ? this.max_buffer_bytes : len
+        if chunk_cap == 0 : chunk_cap = 1
+        while offset < len {
+            let room = this.max_buffer_bytes > 0
+                ? (this.max_buffer_bytes > this.buf.length ? this.max_buffer_bytes - this.buf.length : 0)
+                : (len - offset)
+            if room == 0 {
+                // Drain before feeding more; if still full, drop oldest chunk safely
+                let drained = false
+                while true {
+                    let ev = this.next()
+                    if !isset(ev) : break
+                    out.append(ev)
+                    drained = true
+                }
+                if !drained : break
+                continue
+            }
+            let take = len - offset
+            if take > room : take = room
+            if take > chunk_cap : take = chunk_cap
+            this.feed(bytes.view(offset, take))
+            offset += take
+            while true {
+                let ev = this.next()
+                if !isset(ev) : break
+                out.append(ev)
+            }
+        }
+    }
+
     /// Parses a complete byte slice into all decoded events, flushing any trailing bare ESC.
     + static fn parse_all(bytes: local &[u8]) Array[Event] {
         let p = EventParser.new()
-        p.feed(bytes)
         let out = Array[Event].new()
+        p.parse_into(bytes, out)
         while true {
             let ev = p.next()
             if isset(ev) {
@@ -306,16 +370,34 @@
 
     /// Decodes and returns the next complete `Event`, or `null` if more bytes are needed.
     + fn next() ?Event {
-        if this.in_paste {
-            return this.parse_paste()
-        }
-        if this.buf.length == 0 : return null
+        while true {
+            if this.in_paste {
+                return this.parse_paste()
+            }
+            if this.buf.length == 0 : return null
 
-        let b0 = this.buf[0]
-        if b0 == 0x1b {
-            return this.parse_escape()
+            let b0 = this.buf[0]
+            if b0 == 0x1b {
+                let ev, skipped = this.parse_escape()
+                if isset(ev) : return ev
+                if skipped : continue
+                return null
+            }
+            return this.parse_plain_byte(Modifiers.none())
         }
-        return this.parse_plain_byte(Modifiers.none())
+    }
+
+    fn append_paste_capped(slice: local &[u8]) {
+        if slice.length == 0 : return
+        let limit = this.max_paste_bytes
+        if limit == 0 {
+            this.paste_buf.write(slice)
+            return
+        }
+        if this.paste_buf.length >= limit : return
+        let room = limit - this.paste_buf.length
+        let take = slice.length < room ? slice.length : room
+        if take > 0 : this.paste_buf.write(slice.view(0, take))
     }
 
     fn parse_paste() ?Event {
@@ -327,16 +409,21 @@
             if this.buf[i] == 0x1b {
                 let rem = len - i
                 if rem < 6 {
-                    // Could be a partial end marker: flush bytes before i, keep suffix
-                    if i > 0 {
-                        this.paste_buf.write(this.buf.view(0, i))
-                        this.buf.clear_until(i)
+                    // Only wait if the trailing bytes are actually a prefix of "\x1b[201~"
+                    if is_paste_end_prefix(this.buf, i, rem) {
+                        if i > 0 {
+                            this.append_paste_capped(this.buf.view(0, i))
+                            this.buf.clear_until(i)
+                        }
+                        return null
                     }
-                    return null
+                    // Cannot be end marker; keep scanning past this ESC
+                    i++
+                    continue
                 }
                 if this.buf.starts_with(marker, i) {
                     if i > 0 {
-                        this.paste_buf.write(this.buf.view(0, i))
+                        this.append_paste_capped(this.buf.view(0, i))
                     }
                     this.buf.clear_until(i + 6)
                     this.in_paste = false
@@ -347,19 +434,20 @@
             }
             i++
         }
-        // No ESC found at all: move everything into paste_buf
+        // No matching ESC end marker found: move everything into paste_buf (capped)
         if len > 0 {
-            this.paste_buf.write(this.buf.view(0, len))
+            this.append_paste_capped(this.buf.view(0, len))
             this.buf.clear()
         }
         return null
     }
 
-    fn parse_escape() ?Event {
+    // Returns (event, should_continue_loop)
+    fn parse_escape() (?Event, bool) {
         let len = this.buf.length
         if len < 2 {
             // Wait for potential sequence bytes; caller can call flush_escape() after timeout
-            return null
+            return (null, false)
         }
 
         let b1 = this.buf[1]
@@ -367,26 +455,67 @@
             return this.parse_csi()
         }
         if b1 == 'O' {
-            return this.parse_ss3()
+            return (this.parse_ss3(), false)
+        }
+        // OSC (ESC ]), DCS (ESC P), APC (ESC _), PM (ESC ^), SOS (ESC X) terminal responses
+        if b1 == ']' {
+            return (null, this.skip_string_seq(true))
+        }
+        if b1 == 'P' || b1 == '_' || b1 == '^' || b1 == 'X' {
+            return (null, this.skip_string_seq(false))
         }
         if b1 == 0x1b {
             // Double ESC: emit one Esc and keep the second ESC for whatever follows
             this.buf.clear_until(1)
-            return KeyEvent.code(.esc)
+            return (KeyEvent.code(.esc), false)
         }
 
-        // Alt + key: consume leading ESC and parse the following key with alt=true
-        this.buf.clear_until(1)
-        let ev = this.parse_plain_byte(Modifiers { alt: true })
+        // Alt + key: parse the following byte(s) starting at offset 1 without destructive rollback
+        let ev = this.parse_plain_byte_at(1, Modifiers { alt: true })
         if !isset(ev) {
-            // Incomplete UTF-8 after ESC: restore ESC at front
-            let saved = this.buf.to_string()
-            this.buf.clear()
-            this.buf.write_byte(0x1b)
-            this.buf.write(saved)
-            return null
+            // Incomplete UTF-8 after ESC: leave ESC and partial bytes intact
+            return (null, false)
         }
-        return ev
+        return (ev, false)
+    }
+
+    // Skips OSC (allow_bel=true) or DCS/APC/PM/SOS (allow_bel=false) sequences up to BEL or ST (ESC \).
+    // Returns true if a complete (or oversized/terminated) sequence was consumed, false if waiting for more bytes.
+    fn skip_string_seq(allow_bel: bool) bool {
+        let len = this.buf.length
+        let limit = this.max_osc_len > 0 ? sat_add(2, this.max_osc_len) : uint.$max
+        let pos: uint = 2
+        while pos < len {
+            let b = this.buf[pos]
+            if allow_bel && b == 0x07 {
+                this.buf.clear_until(pos + 1)
+                return true
+            }
+            if b == 0x1b {
+                if pos + 1 >= len {
+                    // Could be start of ST (ESC \)
+                    if pos >= limit {
+                        this.buf.clear_until(pos)
+                        return true
+                    }
+                    return false
+                }
+                if this.buf[pos + 1] == '\\' {
+                    this.buf.clear_until(pos + 2)
+                    return true
+                }
+                // Unexpected ESC starting a new sequence: drop truncated OSC/DCS up to pos
+                this.buf.clear_until(pos)
+                return true
+            }
+            pos++
+            if pos >= limit {
+                // Exceeded DoS limit: abort and drop the oversized payload
+                this.buf.clear_until(pos)
+                return true
+            }
+        }
+        return false
     }
 
     fn parse_ss3() ?Event {
@@ -407,65 +536,84 @@
         return KeyEvent.code(k)
     }
 
-    fn parse_csi() ?Event {
+    fn parse_csi() (?Event, bool) {
         // CSI format: ESC [ <params/intermediates in 0x20..0x3f> <final in 0x40..0x7e>
         let len = this.buf.length
+        let max_params = this.max_csi_len > 0 ? this.max_csi_len : 256
+        let limit = sat_add(2, max_params)
         let pos: uint = 2
         while pos < len {
             let b = this.buf[pos]
             if b >= 0x40 && b <= 0x7e {
                 // Complete CSI sequence: bytes [2 .. pos) are params, b is final
-                let params = slice_buf_string(this.buf, 2, pos - 2)
+                let ev, skipped = this.decode_csi_bytes(this.buf.view(2, pos - 2), b)
                 this.buf.clear_until(pos + 1)
-                return this.decode_csi(params, b)
+                if this.in_paste {
+                    // Bracketed paste just started: continue loop into parse_paste()
+                    return (null, true)
+                }
+                return (ev, skipped)
             }
             if b < 0x20 || b > 0x3f {
-                // Malformed CSI: drop ESC [ and stop
-                this.buf.clear_until(pos + 1)
-                return KeyEvent.code(.unknown)
+                // Malformed CSI: drop up to offending byte (preserve ESC if a new sequence starts)
+                if b == 0x1b {
+                    this.buf.clear_until(pos)
+                } else {
+                    this.buf.clear_until(pos + 1)
+                }
+                return (KeyEvent.code(.unknown), false)
             }
             pos++
+            if pos >= limit {
+                // Oversized / unterminated CSI DoS protection: drop immediately
+                this.buf.clear_until(pos)
+                return (KeyEvent.code(.unknown), false)
+            }
         }
-        // Incomplete CSI sequence
-        return null
+        // Incomplete CSI sequence within bounds
+        return (null, false)
     }
 
-    fn decode_csi(params: String, final_byte: u8) ?Event {
+    // Decodes a complete CSI sequence directly from a zero-copy byte slice without allocating a String.
+    // Note: caller clears `this.buf` immediately after this returns!
+    fn decode_csi_bytes(params: local &[u8], final_byte: u8) (?Event, bool) {
         // Bracketed paste start: ESC[200~
-        if final_byte == '~' && params == "200" {
+        if final_byte == '~' && params.length == 3 && params[0] == '2' && params[1] == '0' && params[2] == '0' {
             this.in_paste = true
             this.paste_buf.clear()
-            return this.parse_paste()
+            return (null, true)
         }
 
         // SGR mouse: ESC[<b;x;yM or ESC[<b;x;ym
-        if params.bytes > 0 && params[0] == '<' && (final_byte == 'M' || final_byte == 'm') {
-            return decode_sgr_mouse(params.range(1, params.bytes - 1), final_byte == 'M')
+        if params.length > 0 && params[0] == '<' && (final_byte == 'M' || final_byte == 'm') {
+            return decode_sgr_mouse_bytes(params.view(1, params.length - 1), final_byte == 'M')
         }
 
-        // Kitty keyboard protocol: ESC[<codepoint>(;<mod>)?u
+        // Kitty keyboard protocol: ESC[<codepoint>(;<mod>(:<event_type>)?)?u
         if final_byte == 'u' {
-            return decode_kitty_key(params)
+            return decode_kitty_key_bytes(params)
         }
 
-        // Parse semicolon-separated numeric params (stripping optional ':' subparams)
-        let p0, p1, count = parse_csi_params(params)
+        // Parse semicolon-separated numeric params (plus optional :event_type on param 2)
+        let p0, p1, count, ev_type = parse_csi_params_bytes(params)
+        // Kitty/xterm key release event (:3) -> ignore cleanly
+        if ev_type == 3 : return (null, true)
         let mods = count >= 2 ? decode_csi_modifiers(p1) : Modifiers.none()
 
-        if final_byte == 'A' : return KeyEvent.code(.up, mods)
-        if final_byte == 'B' : return KeyEvent.code(.down, mods)
-        if final_byte == 'C' : return KeyEvent.code(.right, mods)
-        if final_byte == 'D' : return KeyEvent.code(.left, mods)
-        if final_byte == 'H' : return KeyEvent.code(.home, mods)
-        if final_byte == 'F' : return KeyEvent.code(.end, mods)
+        if final_byte == 'A' : return (KeyEvent.code(.up, mods), false)
+        if final_byte == 'B' : return (KeyEvent.code(.down, mods), false)
+        if final_byte == 'C' : return (KeyEvent.code(.right, mods), false)
+        if final_byte == 'D' : return (KeyEvent.code(.left, mods), false)
+        if final_byte == 'H' : return (KeyEvent.code(.home, mods), false)
+        if final_byte == 'F' : return (KeyEvent.code(.end, mods), false)
         if final_byte == 'Z' {
             mods.shift = true
-            return KeyEvent.code(.backtab, mods)
+            return (KeyEvent.code(.backtab, mods), false)
         }
-        if final_byte == 'P' : return KeyEvent.code(.f1, mods)
-        if final_byte == 'Q' : return KeyEvent.code(.f2, mods)
-        if final_byte == 'R' : return KeyEvent.code(.f3, mods)
-        if final_byte == 'S' : return KeyEvent.code(.f4, mods)
+        if final_byte == 'P' : return (KeyEvent.code(.f1, mods), false)
+        if final_byte == 'Q' : return (KeyEvent.code(.f2, mods), false)
+        if final_byte == 'R' : return (KeyEvent.code(.f3, mods), false)
+        if final_byte == 'S' : return (KeyEvent.code(.f4, mods), false)
 
         if final_byte == '~' {
             let k = Key.unknown
@@ -487,57 +635,61 @@
             else if p0 == 21 : k = .f10
             else if p0 == 23 : k = .f11
             else if p0 == 24 : k = .f12
-            return KeyEvent.code(k, mods)
+            return (KeyEvent.code(k, mods), false)
         }
 
-        return KeyEvent.code(.unknown, mods)
+        return (KeyEvent.code(.unknown, mods), false)
     }
 
     fn parse_plain_byte(base_mods: Modifiers) ?Event {
+        return this.parse_plain_byte_at(0, base_mods)
+    }
+
+    // Parses a plain key or UTF-8 character starting at `offset` in `this.buf` (so Alt+key
+    // can inspect at offset 1 without modifying `this.buf` on incomplete UTF-8).
+    fn parse_plain_byte_at(offset: uint, base_mods: Modifiers) ?Event {
         let len = this.buf.length
-        if len == 0 : return null
-        let b0 = this.buf[0]
+        if offset >= len : return null
+        let b0 = this.buf[offset]
 
         if b0 == 0x0d || b0 == 0x0a {
-            this.buf.clear_until(1)
+            this.buf.clear_until(offset + 1)
             return KeyEvent.code(.enter, base_mods)
         }
         if b0 == 0x09 {
-            this.buf.clear_until(1)
+            this.buf.clear_until(offset + 1)
             return KeyEvent.code(.tab, base_mods)
         }
         if b0 == 0x7f || b0 == 0x08 {
-            this.buf.clear_until(1)
+            this.buf.clear_until(offset + 1)
             return KeyEvent.code(.backspace, base_mods)
         }
         if b0 == 0x00 {
-            this.buf.clear_until(1)
+            this.buf.clear_until(offset + 1)
             let mods = Modifiers { ctrl: true, alt: base_mods.alt, shift: base_mods.shift }
             return KeyEvent.char(" ", mods)
         }
         if b0 >= 0x01 && b0 <= 0x1a {
-            this.buf.clear_until(1)
+            this.buf.clear_until(offset + 1)
             let mods = Modifiers { ctrl: true, alt: base_mods.alt, shift: base_mods.shift }
             let letter = ('a'.to(u8) + (b0 - 1))
-            let s = utf8_encode(letter.to(u32))
             return KeyEvent {
                 key: .char
                 codepoint: letter.to(u32)
-                text: s
+                text: ascii_char_string(letter)
                 modifiers: mods
             }
         }
         if b0 < 0x20 {
-            this.buf.clear_until(1)
+            this.buf.clear_until(offset + 1)
             return KeyEvent.code(.unknown, base_mods)
         }
         if b0 < 0x80 {
-            this.buf.clear_until(1)
-            let s = utf8_encode(b0.to(u32))
+            this.buf.clear_until(offset + 1)
             return KeyEvent {
                 key: .char
                 codepoint: b0.to(u32)
-                text: s
+                text: ascii_char_string(b0)
                 modifiers: base_mods
             }
         }
@@ -549,22 +701,23 @@
         else if (b0 & 0xf8) == 0xf0 : needed = 4
         else {
             // Stray continuation or invalid lead byte
-            this.buf.clear_until(1)
+            this.buf.clear_until(offset + 1)
             return KeyEvent.code(.unknown, base_mods)
         }
 
-        if len < needed {
+        if len - offset < needed {
             // Wait for remaining UTF-8 bytes
             return null
         }
 
-        let raw = slice_buf_string(this.buf, 0, needed)
-        let cp, decoded_len = utf8_decode_at(raw, 0)
-        this.buf.clear_until(decoded_len > 0 ? decoded_len : 1)
+        let cp, decoded_len = utf8_decode_bytes(this.buf.view(offset, needed), 0)
+        let consume = decoded_len > 0 ? decoded_len : 1
         if cp == 0xfffd {
+            this.buf.clear_until(offset + consume)
             return KeyEvent.code(.unknown, base_mods)
         }
-        let text = utf8_encode(cp)
+        let text = bytes_slice_to_string(this.buf.view(offset, consume), 0, consume)
+        this.buf.clear_until(offset + consume)
         return KeyEvent {
             key: .char
             codepoint: cp
@@ -574,32 +727,69 @@
     }
 }
 
-fn slice_buf_string(buf: ByteBuffer, offset: uint, len: uint) String {
-    if len == 0 || offset >= buf.length : return ""
-    let avail = buf.length - offset
-    let take = len < avail ? len : avail
-    let out = ByteBuffer.new(take)
-    out.write(buf.view(offset, take))
-    return out.into_string()
+fn is_paste_end_prefix(buf: ByteBuffer, offset: uint, rem: uint) bool {
+    let marker = "\x1b[201~"
+    if rem == 0 || rem >= 6 : return false
+    let k: uint = 0
+    while k < rem {
+        if buf[offset + k] != marker[k] : return false
+        k++
+    }
+    return true
 }
 
-fn parse_uint_prefix(s: String, start: uint, end: uint) uint {
+fn parse_uint_prefix_bytes(s: local &[u8], start: uint, end: uint) uint {
     let val: uint = 0
     let i = start
     while i < end {
         let ch = s[i]
         if ch == ':' : break
         if ch >= '0' && ch <= '9' {
-            val = val * 10 + (ch - '0').to(uint)
+            let digit = (ch - '0').to(uint)
+            if val > (uint.$max - digit) / 10 {
+                val = uint.$max
+            } else {
+                val = val * 10 + digit
+            }
         }
         i++
     }
     return val
 }
 
-fn parse_csi_params(params: String) (uint, uint, uint) {
-    if params.bytes == 0 : return (0, 0, 0)
-    let len = params.bytes
+fn parse_strict_uint_bytes(s: local &[u8], start: uint, end: uint) (uint, bool) {
+    if start >= end : return (0, false)
+    let val: uint = 0
+    let i = start
+    while i < end {
+        let ch = s[i]
+        if ch < '0' || ch > '9' : return (0, false)
+        let digit = (ch - '0').to(uint)
+        if val > (uint.$max - digit) / 10 {
+            val = uint.$max
+        } else {
+            val = val * 10 + digit
+        }
+        i++
+    }
+    return (val, true)
+}
+
+fn parse_subparam_event_type(s: local &[u8], start: uint, end: uint) uint {
+    let i = start
+    while i < end {
+        if s[i] == ':' {
+            return parse_uint_prefix_bytes(s, i + 1, end)
+        }
+        i++
+    }
+    return 0
+}
+
+// Returns (p0, p1, param_count, event_type_subparam)
+fn parse_csi_params_bytes(params: local &[u8]) (uint, uint, uint, uint) {
+    let len = params.length
+    if len == 0 : return (0, 0, 0, 0)
     let semi: uint = len
     let i: uint = 0
     while i < len {
@@ -609,8 +799,8 @@ fn parse_csi_params(params: String) (uint, uint, uint) {
         }
         i++
     }
-    let p0 = parse_uint_prefix(params, 0, semi)
-    if semi >= len : return (p0, 0, 1)
+    let p0 = parse_uint_prefix_bytes(params, 0, semi)
+    if semi >= len : return (p0, 0, 1, 0)
     let next_start = semi + 1
     let next_end = len
     let j = next_start
@@ -621,8 +811,9 @@ fn parse_csi_params(params: String) (uint, uint, uint) {
         }
         j++
     }
-    let p1 = parse_uint_prefix(params, next_start, next_end)
-    return (p0, p1, 2)
+    let p1 = parse_uint_prefix_bytes(params, next_start, next_end)
+    let ev_type = parse_subparam_event_type(params, next_start, next_end)
+    return (p0, p1, 2, ev_type)
 }
 
 fn decode_csi_modifiers(param: uint) Modifiers {
@@ -635,25 +826,31 @@ fn decode_csi_modifiers(param: uint) Modifiers {
     }
 }
 
-fn decode_sgr_mouse(params: String, pressed: bool) MouseEvent {
-    // Format: b;x;y
-    let len = params.bytes
+fn decode_sgr_mouse_bytes(params: local &[u8], pressed: bool) (?Event, bool) {
+    // Strict format: b;x;y (exactly two semicolons and three non-empty decimal integers)
+    let len = params.length
     let s1: uint = len
     let s2: uint = len
     let i: uint = 0
     while i < len {
         if params[i] == ';' {
-            if s1 == len : s1 = i
-            else if s2 == len {
+            if s1 == len {
+                s1 = i
+            } else if s2 == len {
                 s2 = i
-                break
+            } else {
+                // Extra semicolon -> malformed
+                return (KeyEvent.code(.unknown), false)
             }
         }
         i++
     }
-    let cb = parse_uint_prefix(params, 0, s1)
-    let cx = s1 < len ? parse_uint_prefix(params, s1 + 1, s2) : 1
-    let cy = s2 < len ? parse_uint_prefix(params, s2 + 1, len) : 1
+    if s1 == len || s2 == len : return (KeyEvent.code(.unknown), false)
+
+    let cb, ok_b = parse_strict_uint_bytes(params, 0, s1)
+    let cx, ok_x = parse_strict_uint_bytes(params, s1 + 1, s2)
+    let cy, ok_y = parse_strict_uint_bytes(params, s2 + 1, len)
+    if !ok_b || !ok_x || !ok_y : return (KeyEvent.code(.unknown), false)
 
     let x = cx > 0 ? cx - 1 : 0
     let y = cy > 0 ? cy - 1 : 0
@@ -665,8 +862,15 @@ fn decode_sgr_mouse(params: String, pressed: bool) MouseEvent {
     }
 
     if (cb & 64) != 0 {
-        let kind = (cb & 1) == 0 ? MouseKind.scroll_up : MouseKind.scroll_down
-        return MouseEvent { kind: kind, button: .none, x: x, y: y, modifiers: mods }
+        let wheel = cb & 3
+        if wheel == 0 {
+            return (MouseEvent { kind: .scroll_up, button: .none, x: x, y: y, modifiers: mods }, false)
+        }
+        if wheel == 1 {
+            return (MouseEvent { kind: .scroll_down, button: .none, x: x, y: y, modifiers: mods }, false)
+        }
+        // Horizontal scroll (codes 66/67): ignore rather than misreporting as vertical scroll
+        return (null, true)
     }
 
     let btn_code = cb & 3
@@ -680,29 +884,36 @@ fn decode_sgr_mouse(params: String, pressed: bool) MouseEvent {
         kind = button == .none ? MouseKind.move : MouseKind.drag
     }
 
-    return MouseEvent {
+    return (MouseEvent {
         kind: kind
         button: button
         x: x
         y: y
         modifiers: mods
-    }
+    }, false)
 }
 
-fn decode_kitty_key(params: String) KeyEvent {
-    let cp, mod_param, count = parse_csi_params(params)
+fn decode_kitty_key_bytes(params: local &[u8]) (?Event, bool) {
+    let cp, mod_param, count, ev_type = parse_csi_params_bytes(params)
+    // Ignore Kitty key-release events (:3) so they don't fire as duplicate key presses
+    if ev_type == 3 : return (null, true)
+
     let mods = count >= 2 ? decode_csi_modifiers(mod_param) : Modifiers.none()
 
-    if cp == 13 : return KeyEvent.code(.enter, mods)
-    if cp == 9 : return KeyEvent.code(.tab, mods)
-    if cp == 27 : return KeyEvent.code(.esc, mods)
-    if cp == 127 || cp == 8 : return KeyEvent.code(.backspace, mods)
+    if cp == 13 : return (KeyEvent.code(.enter, mods), false)
+    if cp == 9 : return (KeyEvent.code(.tab, mods), false)
+    if cp == 27 : return (KeyEvent.code(.esc, mods), false)
+    if cp == 127 || cp == 8 : return (KeyEvent.code(.backspace, mods), false)
+
+    if cp == 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
+        return (KeyEvent.code(.unknown, mods), false)
+    }
 
     let code = cp.to(u32)
-    return KeyEvent {
+    return (KeyEvent {
         key: .char
         codepoint: code
         text: utf8_encode(code)
         modifiers: mods
-    }
+    }, false)
 }

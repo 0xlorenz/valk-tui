@@ -16,14 +16,18 @@ alias ProgressBar for Gauge
 ## Enums for 'main'
 
 ```js
-// Horizontal text alignment used by `Block` titles and `Paragraph` lines.
+// Horizontal text alignment used by `Block` titles, `Paragraph` lines, `Table` columns, and `Divider`.
 + enum Alignment { left, center, right }
 // Box-drawing border style for a `Block`.
 + enum BorderType { none, plain, rounded, double, thick }
 // The representation of a terminal color.
 + enum ColorKind { reset, ansi, indexed, rgb }
+// Terminal color capability level used for automatic color downgrading.
++ enum ColorProfile { no_color, ansi16, ansi256, truecolor }
 // Kind of sizing rule for a `Constraint`.
 + enum ConstraintKind { fixed, percent, min, max, fill }
+// Hardware terminal cursor shape (DECSCUSR `CSI Ps SP q`).
++ enum CursorShape { default_shape, blinking_block, steady_block, blinking_underline, steady_underline, blinking_bar, steady_bar }
 // Axis along which a `Layout` splits an area.
 + enum Direction { horizontal, vertical }
 // Logical key codes produced by the terminal input parser.
@@ -36,7 +40,7 @@ alias ProgressBar for Gauge
 
 ### Alignment
 
-Horizontal text alignment used by `Block` titles and `Paragraph` lines.
+Horizontal text alignment used by `Block` titles, `Paragraph` lines, `Table` columns, and `Divider`.
 
 ### BorderType
 
@@ -46,9 +50,17 @@ Box-drawing border style for a `Block`.
 
 The representation of a terminal color.
 
+### ColorProfile
+
+Terminal color capability level used for automatic color downgrading.
+
 ### ConstraintKind
 
 Kind of sizing rule for a `Constraint`.
+
+### CursorShape
+
+Hardware terminal cursor shape (DECSCUSR `CSI Ps SP q`).
 
 ### Direction
 
@@ -71,16 +83,26 @@ Kind of mouse action in a `MouseEvent`.
 ```js
 // Returns whether stdout supports ANSI escape codes (delegates to `valk.ansi.supported()`).
 + fn ansi_supported() bool
+// Zero-copy display width computation in terminal columns over a UTF-8 byte slice.
++ fn bytes_width(bytes: local &[u8]) uint
 // Returns the terminal display width in columns of a Unicode codepoint: `0`, `1`, or `2`.
 + fn char_width(cp: u32) uint
-// Runs an Elm/MVC-style `App` loop on `term`, handling events, periodic ticks, and diffed redraws.
+// Detects the active terminal `ColorProfile` from environment variables (`NO_COLOR`, `COLORTERM`, `TERM`, and `WT_SESSION` on Windows).
++ fn detect_color_profile() ColorProfile
+// Pure helper that determines a `ColorProfile` from explicit environment variable values.
++ fn detect_color_profile_from(no_color: String, colorterm: String, term: String) ColorProfile
+// Runs an Elm/MVC-style `App` loop on `term`, handling events, periodic ticks, event batching / resize coalescing, and diffed redraws.
 + fn run_app(term: Terminal, app: App, options: AppOptions (AppOptions{})) void !TuiError
 // Returns the terminal display width in columns of a UTF-8 string.
 + fn string_width(s: String) uint
 // Decodes a single UTF-8 codepoint starting at byte `offset` in `s`.
 + fn utf8_decode_at(s: String, offset: uint) (u32, uint)
+// Zero-copy UTF-8 decoder operating directly on a byte slice starting at `offset`.
++ fn utf8_decode_bytes(bytes: local &[u8], offset: uint) (u32, uint)
 // Encodes a Unicode codepoint as a UTF-8 string.
 + fn utf8_encode(cp: u32) String
+// Encodes a Unicode codepoint as UTF-8 into caller-provided `out` slice without heap allocation.
++ fn utf8_encode_in(cp: u32, out: local mut &[u8]) uint
 // Returns whether console output expects UTF-8 (delegates to `valk.ansi.utf8_supported()`).
 + fn utf8_supported() bool
 ```
@@ -89,13 +111,27 @@ Kind of mouse action in a `MouseEvent`.
 
 Returns whether stdout supports ANSI escape codes (delegates to `valk.ansi.supported()`).
 
+### bytes_width
+
+Zero-copy display width computation in terminal columns over a UTF-8 byte slice.
+
 ### char_width
 
 Returns the terminal display width in columns of a Unicode codepoint: `0`, `1`, or `2`.
 
+### detect_color_profile
+
+Detects the active terminal `ColorProfile` from environment variables
+(`NO_COLOR`, `COLORTERM`, `TERM`, and `WT_SESSION` on Windows).
+
+### detect_color_profile_from
+
+Pure helper that determines a `ColorProfile` from explicit environment variable values.
+
 ### run_app
 
-Runs an Elm/MVC-style `App` loop on `term`, handling events, periodic ticks, and diffed redraws.
+Runs an Elm/MVC-style `App` loop on `term`, handling events, periodic ticks, event batching
+/ resize coalescing, and diffed redraws.
 
 When `options.manage_terminal` is `true` (the default), calls `term.setup(options.mouse)`
 and restores the terminal via `defer term.close()` on exit.
@@ -110,9 +146,25 @@ Decodes a single UTF-8 codepoint starting at byte `offset` in `s`.
 
 Returns `(codepoint, byte_length)`. Invalid bytes decode as U+FFFD with length 1.
 
+### utf8_decode_bytes
+
+Zero-copy UTF-8 decoder operating directly on a byte slice starting at `offset`.
+
+Returns `(codepoint, byte_length)`. Invalid or truncated sequences, overlong encodings,
+and UTF-16 surrogates decode as U+FFFD with length 1.
+
 ### utf8_encode
 
 Encodes a Unicode codepoint as a UTF-8 string.
+
+UTF-16 surrogates (`0xd800..0xdfff`) and invalid codepoints (`> 0x10ffff`) return `"\u{fffd}"`.
+
+### utf8_encode_in
+
+Encodes a Unicode codepoint as UTF-8 into caller-provided `out` slice without heap allocation.
+
+UTF-16 surrogates (`0xd800..0xdfff`) and out-of-range codepoints (`> 0x10ffff`) are encoded
+as U+FFFD (`EF BF BD`). Returns the number of bytes written (`1..4`), or `0` if `out` is too small.
 
 ### utf8_supported
 
@@ -123,11 +175,11 @@ Returns whether console output expects UTF-8 (delegates to `valk.ansi.utf8_suppo
 ```js
 // Real TTY backend using POSIX `termios`/`ioctl`/`poll` on Linux and macOS, or Win32 virtual terminal console APIs on Windows.
 + class AnsiBackend is Backend {
-    // Enables raw mode on the terminal and installs a `SIGWINCH` resize handler on POSIX.
+    // Enables raw mode on the terminal and installs a `SIGWINCH` resize handler on POSIX, saving the previous signal handler so `leave_raw_mode()` restores it cleanly.
     + fn enter_raw_mode() void !TuiError
     // Returns whether the input and output descriptors are connected to a TTY.
     + fn is_tty() bool
-    // Restores the saved terminal mode settings. Safe to call multiple times.
+    // Restores the saved terminal mode settings and previous `SIGWINCH` handler. Safe to call multiple times.
     + fn leave_raw_mode() void !TuiError
     // Creates an `AnsiBackend` attached to standard input (`0`) and standard output (`1`).
     + static fn new(in_fd: i32 (0), out_fd: i32 (1)) AnsiBackend
@@ -135,7 +187,7 @@ Returns whether console output expects UTF-8 (delegates to `valk.ansi.utf8_suppo
     + fn read_event(timeout_ms: uint) ?(Event) !TuiError
     // Queries the current terminal dimensions `(width, height)`. Defaults to `(80, 24)` if unavailable.
     + fn size() (uint, uint)
-    // Writes all `bytes` to the terminal output descriptor.
+    // Writes all `bytes` to the terminal output descriptor, retrying on `EINTR`.
     + fn write(bytes: local &[u8]) void !TuiError
 }
 ```
@@ -147,7 +199,8 @@ virtual terminal console APIs on Windows.
 
 #### enter_raw_mode
 
-Enables raw mode on the terminal and installs a `SIGWINCH` resize handler on POSIX.
+Enables raw mode on the terminal and installs a `SIGWINCH` resize handler on POSIX,
+saving the previous signal handler so `leave_raw_mode()` restores it cleanly.
 
 #### is_tty
 
@@ -155,7 +208,7 @@ Returns whether the input and output descriptors are connected to a TTY.
 
 #### leave_raw_mode
 
-Restores the saved terminal mode settings. Safe to call multiple times.
+Restores the saved terminal mode settings and previous `SIGWINCH` handler. Safe to call multiple times.
 
 #### new
 
@@ -165,13 +218,16 @@ Creates an `AnsiBackend` attached to standard input (`0`) and standard output (`
 
 Reads the next event, waiting up to `timeout_ms` milliseconds.
 
+Retries cleanly on `EINTR` and throws `TuiError.io_error` on EOF/hangup so event loops
+terminate instead of busy-spinning.
+
 #### size
 
 Queries the current terminal dimensions `(width, height)`. Defaults to `(80, 24)` if unavailable.
 
 #### write
 
-Writes all `bytes` to the terminal output descriptor.
+Writes all `bytes` to the terminal output descriptor, retrying on `EINTR`.
 
 ```js
 // Elm/MVC-style application interface driven by `run_app()`.
@@ -202,6 +258,8 @@ Draws the current application state into `frame`.
 + class AppOptions {
     // Whether `run_app()` should enter raw mode, alternate screen, hide cursor, and restore everything automatically on exit. Set to `false` for custom or headless setups.
     + manage_terminal: bool
+    // Maximum number of immediately queued events drained in a single batch before redrawing (coalesces rapid key repeat, mouse drag, and resize bursts; `1` disables batching).
+    + max_batch_events: uint
     // Maximum number of loop iterations (`0` means unlimited; useful for bounded headless tests).
     + max_iterations: uint
     // Whether to enable SGR 1006 mouse tracking when `manage_terminal` is true.
@@ -219,6 +277,11 @@ Configuration options for `run_app()`.
 
 Whether `run_app()` should enter raw mode, alternate screen, hide cursor, and
 restore everything automatically on exit. Set to `false` for custom or headless setups.
+
+#### max_batch_events
+
+Maximum number of immediately queued events drained in a single batch before redrawing
+(coalesces rapid key repeat, mouse drag, and resize bursts; `1` disables batching).
 
 #### max_iterations
 
@@ -275,33 +338,167 @@ Returns the current terminal dimensions as `(width, height)` in cells.
 Writes raw bytes (such as ANSI escape sequences and UTF-8 text) to the terminal.
 
 ```js
-// A container widget that draws an optional border, title, background fill, and inner padding.
+// A single labeled bar entry in a `BarChart`.
++ struct Bar {
+    // Category label displayed beneath the bar.
+    + label: String
+    // Optional per-bar style override (defaults to `BarChart.bar_style` when `null`).
+    + style: ?Style
+    // Numeric value determining bar height.
+    + value: uint
+
+    // Creates a `Bar` with `label`, `value`, and optional `style`.
+    + static fn new(label: String, value: uint, style: ?Style (null)) Bar
+}
+```
+
+### Bar
+
+A single labeled bar entry in a `BarChart`.
+
+#### label
+
+Category label displayed beneath the bar.
+
+#### style
+
+Optional per-bar style override (defaults to `BarChart.bar_style` when `null`).
+
+#### value
+
+Numeric value determining bar height.
+
+#### new
+
+Creates a `Bar` with `label`, `value`, and optional `style`.
+
+```js
+// Vertical bar chart widget for terminal dashboards with auto-scaling, optional value labels, and per-bar styling.
++ class BarChart is Widget {
+    // Horizontal gap in columns between adjacent bars.
+    + bar_gap: uint
+    // Default style for filled bar columns.
+    + bar_style: Style
+    // Width of each bar in columns (minimum `1`).
+    + bar_width: uint
+    // Bars to render left-to-right.
+    + bars: Array[Bar]
+    // Optional surrounding `Block`.
+    + block: ?Block
+    // Style for bottom category labels.
+    + label_style: Style
+    // Explicit maximum scale (`0` auto-scales to the highest bar value).
+    + max_value: uint
+    // Whether to display the numeric value above/inside each bar.
+    + show_values: bool
+    // Base style for the chart area.
+    + style: Style
+    // Style for numeric value labels.
+    + value_style: Style
+
+    // Creates a `BarChart` from `bars`.
+    + static fn new(bars: Array[Bar]) BarChart
+    // Renders the bar chart into `buf`.
+    + fn render(area: Rect, buf: Buffer) void
+}
+```
+
+### BarChart
+
+Vertical bar chart widget for terminal dashboards with auto-scaling, optional value labels,
+and per-bar styling.
+
+#### bar_gap
+
+Horizontal gap in columns between adjacent bars.
+
+#### bar_style
+
+Default style for filled bar columns.
+
+#### bar_width
+
+Width of each bar in columns (minimum `1`).
+
+#### bars
+
+Bars to render left-to-right.
+
+#### block
+
+Optional surrounding `Block`.
+
+#### label_style
+
+Style for bottom category labels.
+
+#### max_value
+
+Explicit maximum scale (`0` auto-scales to the highest bar value).
+
+#### show_values
+
+Whether to display the numeric value above/inside each bar.
+
+#### style
+
+Base style for the chart area.
+
+#### value_style
+
+Style for numeric value labels.
+
+#### new
+
+Creates a `BarChart` from `bars`.
+
+#### render
+
+Renders the bar chart into `buf`.
+
+```js
+// A container widget that draws an optional border (full or selective sides), top and bottom titles (plain or rich-text `Line`), background fill, and inner padding.
 + class Block is Widget {
+    // Which edges of the border are drawn when `borders != BorderType.none`.
+    + border_sides: BorderSides
     // Style applied to the border characters.
     + border_style: Style
     // Border drawing style (`none`, `plain`, `rounded`, `double`, `thick`).
     + borders: BorderType
+    // Optional plain-text title drawn on the bottom edge.
+    + bottom_title: String
+    // Horizontal alignment of the bottom title.
+    + bottom_title_alignment: Alignment
+    // Optional rich-text `Line` title drawn on the bottom edge (takes precedence over `bottom_title`).
+    + bottom_title_line: ?Line
     // Inner padding inside the border.
     + padding: Padding
     // Base background/foreground style filled across the entire block area.
     + style: Style
-    // Optional title drawn on the top edge.
+    // Optional plain-text title drawn on the top edge.
     + title: String
-    // Horizontal alignment of `title`.
+    // Horizontal alignment of the top title.
     + title_alignment: Alignment
-    // Style applied to `title` (patched on top of `border_style`).
+    // Optional rich-text `Line` title drawn on the top edge (takes precedence over `title` when set).
+    + title_line: ?Line
+    // Style applied to the title (patched on top of `border_style`).
     + title_style: Style
 
-    // Returns the content `Rect` inside this block's border and padding.
+    // Returns the content `Rect` inside this block's enabled border edges and padding.
     + fn inner(area: Rect) Rect
-    // Renders the block background, border, and title into `buf`.
+    // Renders the block background, border, and titles into `buf`, strictly clipped to `buf.area`.
     + fn render(area: Rect, buf: Buffer) void
 }
 ```
 
 ### Block
 
-A container widget that draws an optional border, title, background fill, and inner padding.
+A container widget that draws an optional border (full or selective sides), top and bottom
+titles (plain or rich-text `Line`), background fill, and inner padding.
+
+#### border_sides
+
+Which edges of the border are drawn when `borders != BorderType.none`.
 
 #### border_style
 
@@ -310,6 +507,18 @@ Style applied to the border characters.
 #### borders
 
 Border drawing style (`none`, `plain`, `rounded`, `double`, `thick`).
+
+#### bottom_title
+
+Optional plain-text title drawn on the bottom edge.
+
+#### bottom_title_alignment
+
+Horizontal alignment of the bottom title.
+
+#### bottom_title_line
+
+Optional rich-text `Line` title drawn on the bottom edge (takes precedence over `bottom_title`).
 
 #### padding
 
@@ -321,23 +530,86 @@ Base background/foreground style filled across the entire block area.
 
 #### title
 
-Optional title drawn on the top edge.
+Optional plain-text title drawn on the top edge.
 
 #### title_alignment
 
-Horizontal alignment of `title`.
+Horizontal alignment of the top title.
+
+#### title_line
+
+Optional rich-text `Line` title drawn on the top edge (takes precedence over `title` when set).
 
 #### title_style
 
-Style applied to `title` (patched on top of `border_style`).
+Style applied to the title (patched on top of `border_style`).
 
 #### inner
 
-Returns the content `Rect` inside this block's border and padding.
+Returns the content `Rect` inside this block's enabled border edges and padding.
 
 #### render
 
-Renders the block background, border, and title into `buf`.
+Renders the block background, border, and titles into `buf`, strictly clipped to `buf.area`.
+
+```js
+// Selective border edge mask for `Block` (defaults to all four sides enabled).
++ struct BorderSides {
+    // Draw bottom border edge.
+    + bottom: bool
+    // Draw left border edge.
+    + left: bool
+    // Draw right border edge.
+    + right: bool
+    // Draw top border edge.
+    + top: bool
+
+    // All four border edges enabled.
+    + static fn all() BorderSides
+    // Only left and right edges enabled.
+    + static fn left_right() BorderSides
+    // No border edges enabled.
+    + static fn none() BorderSides
+    // Only top and bottom edges enabled.
+    + static fn top_bottom() BorderSides
+}
+```
+
+### BorderSides
+
+Selective border edge mask for `Block` (defaults to all four sides enabled).
+
+#### bottom
+
+Draw bottom border edge.
+
+#### left
+
+Draw left border edge.
+
+#### right
+
+Draw right border edge.
+
+#### top
+
+Draw top border edge.
+
+#### all
+
+All four border edges enabled.
+
+#### left_right
+
+Only left and right edges enabled.
+
+#### none
+
+No border edges enabled.
+
+#### top_bottom
+
+Only top and bottom edges enabled.
 
 ```js
 // A 2D grid of styled terminal cells supporting clipping, wide characters, and ANSI diffing.
@@ -355,6 +627,10 @@ Renders the block background, border, and title into `buf`.
     + fn copy_from(other: Buffer) void
     // Emits minimal ANSI escape sequences into `out` to update the terminal from `prev` to `this`.
     + fn diff_to_ansi(prev: Buffer, out: ByteBuffer, full_redraw: bool (false)) void
+    // Emits minimal ANSI escape sequences into `out`, downgrading cell colors to `profile`.
+    + fn diff_to_ansi_for(prev: Buffer, out: ByteBuffer, profile: ColorProfile, full_redraw: bool (false)) void
+    // Streams minimal ANSI diff escape sequences into any `io.Writer`.
+    + fn diff_to_ansi_into(prev: Buffer, out: Writer, full_redraw: bool (false)) void !io:IoError
     // Creates a blank buffer matching the dimensions of `area`.
     + static fn empty(area: Rect) Buffer
     // Fills `rect` (clipped to the buffer) with `symbol` and `style`.
@@ -371,8 +647,20 @@ Renders the block background, border, and title into `buf`.
     + fn resize(width: uint, height: uint) void
     // Returns the plain text of row `y` (without ANSI styles), or `""` if out of bounds.
     + fn row_text(y: uint) String
+    // Writes UTF-8 `bytes` starting at `(x, y)` with `style`, clipping at the buffer edge.
+    + fn set_bytes(x: uint, y: uint, bytes: local &[u8], style: Style) uint
+    // Zero-copy / low-allocation write of UTF-8 `bytes` starting at `(x, y)` with `style`, clipped to `max_width` columns and buffer bounds. Returns the number of columns written.
+    + fn set_bytes_clipped(x: uint, y: uint, max_width: uint, bytes: local &[u8], style: Style) uint
     // Sets a single cell at `(x, y)` with `symbol` and `style`.
     + fn set_cell(x: uint, y: uint, symbol: String, style: Style) void
+    // Writes a rich-text `Line` starting at `(x, y)`, clipping at the buffer edge.
+    + fn set_line(x: uint, y: uint, line: Line) uint
+    // Writes a rich-text `Line` starting at `(x, y)`, clipped to `max_width` columns.
+    + fn set_line_clipped(x: uint, y: uint, max_width: uint, line: Line, base_style: Style (.{})) uint
+    // Writes a rich-text `Line` starting at `(x, y)`, skipping `scroll_x` display columns from the left and clipping to `max_width` columns. Returns the number of columns written.
+    + fn set_line_scrolled(x: uint, y: uint, max_width: uint, scroll_x: uint, line: Line, base_style: Style (.{})) uint
+    // Writes a single styled `Span` starting at `(x, y)`, clipped to `max_width` columns.
+    + fn set_span(x: uint, y: uint, max_width: uint, span: Span, base_style: Style (.{})) uint
     // Writes `text` starting at `(x, y)` with `style`, clipping at the buffer edge.
     + fn set_string(x: uint, y: uint, text: String, style: Style) uint
     // Writes `text` starting at `(x, y)` with `style`, clipped to `max_width` columns and the buffer bounds. Returns the number of columns written.
@@ -383,6 +671,8 @@ Renders the block background, border, and title into `buf`.
     + fn to_plain_string() String
     // Buffer width in columns.
     + get width: uint
+    // Appends the plain text of row `y` (without ANSI styles) directly into `out`.
+    + fn write_row_text(y: uint, out: ByteBuffer) void
 }
 ```
 
@@ -417,6 +707,14 @@ Emits minimal ANSI escape sequences into `out` to update the terminal from `prev
 When `full_redraw` is `true` or the buffer dimensions changed, clears the screen first
 and redraws every non-blank cell.
 
+#### diff_to_ansi_for
+
+Emits minimal ANSI escape sequences into `out`, downgrading cell colors to `profile`.
+
+#### diff_to_ansi_into
+
+Streams minimal ANSI diff escape sequences into any `io.Writer`.
+
 #### empty
 
 Creates a blank buffer matching the dimensions of `area`.
@@ -441,21 +739,65 @@ Returns whether `(x, y)` is inside the buffer bounds.
 
 Creates a blank buffer of `width` columns by `height` rows.
 
+Dimensions are safely bounded so `width * height` cannot overflow or exhaust memory.
+
 #### resize
 
 Resizes the buffer to `width` x `height` and clears all cells.
+
+Dimensions are safely bounded so `width * height` cannot overflow or exhaust memory.
 
 #### row_text
 
 Returns the plain text of row `y` (without ANSI styles), or `""` if out of bounds.
 
+#### set_bytes
+
+Writes UTF-8 `bytes` starting at `(x, y)` with `style`, clipping at the buffer edge.
+
+Returns the number of columns written.
+
+#### set_bytes_clipped
+
+Zero-copy / low-allocation write of UTF-8 `bytes` starting at `(x, y)` with `style`,
+clipped to `max_width` columns and buffer bounds. Returns the number of columns written.
+
+Printable ASCII characters avoid heap allocation via a static single-character table.
+Control bytes (C0, ESC, DEL, C1) are skipped safely.
+
 #### set_cell
 
 Sets a single cell at `(x, y)` with `symbol` and `style`.
 
-Out-of-bounds writes are ignored. Wide (2-column) characters mark the following cell
-as a continuation (`skip = true`) and are replaced with a space if they would overflow
-the right edge. Overwriting either half of an existing wide character clears its partner.
+Control characters (C0, ESC `0x1b`, DEL `0x7f`, C1 `U+0080..U+009F`) are stripped so
+untrusted text cannot inject terminal escape sequences. Out-of-bounds writes are ignored.
+Wide (2-column) characters mark the following cell as a continuation (`skip = true`) and
+are replaced with a space if they would overflow the right edge. Overwriting either half
+of an existing wide character clears its partner.
+
+#### set_line
+
+Writes a rich-text `Line` starting at `(x, y)`, clipping at the buffer edge.
+
+Returns the number of columns written.
+
+#### set_line_clipped
+
+Writes a rich-text `Line` starting at `(x, y)`, clipped to `max_width` columns.
+
+`base_style` is patched beneath `line.style` and each span's style.
+Returns the number of columns written.
+
+#### set_line_scrolled
+
+Writes a rich-text `Line` starting at `(x, y)`, skipping `scroll_x` display columns
+from the left and clipping to `max_width` columns. Returns the number of columns written.
+
+#### set_span
+
+Writes a single styled `Span` starting at `(x, y)`, clipped to `max_width` columns.
+
+Returns the number of columns written.
 
 #### set_string
 
@@ -479,6 +821,12 @@ Returns all rows joined by `"\n"`, useful for snapshot assertions in tests.
 #### width
 
 Buffer width in columns.
+
+#### write_row_text
+
+Appends the plain text of row `y` (without ANSI styles) directly into `out`.
+
+Does nothing if `y` is out of bounds. Avoids intermediate buffer and string allocations.
 
 ```js
 // A single styled cell in a terminal `Buffer`.
@@ -528,6 +876,37 @@ Returns whether two cells have the same symbol, style, and skip flag.
 Returns whether this cell is a default blank space.
 
 ```js
+// Erases every cell inside `area` (resetting to blank spaces with optional `style`).
++ class Clear is Widget {
+    // Fill style applied to cleared cells (defaults to `Style.default()`).
+    + style: Style
+
+    // Creates a default `Clear` widget.
+    + static fn new(style: Style (.{})) Clear
+    // Clears `area` in `buf`.
+    + fn render(area: Rect, buf: Buffer) void
+}
+```
+
+### Clear
+
+Erases every cell inside `area` (resetting to blank spaces with optional `style`).
+
+Essential before rendering floating modals, popups, or overlays on top of existing widgets.
+
+#### style
+
+Fill style applied to cleared cells (defaults to `Style.default()`).
+
+#### new
+
+Creates a default `Clear` widget.
+
+#### render
+
+Clears `area` in `buf`.
+
+```js
 // A terminal foreground or background color.
 + struct Color {
     // Blue channel for `rgb`.
@@ -567,8 +946,12 @@ Returns whether this cell is a default blank space.
     + fn clone() Color
     // Standard ANSI cyan (color 6).
     + static fn cyan() Color
+    // Downgrades this color to fit within `profile` (`no_color`, `ansi16`, `ansi256`, or `truecolor`).
+    + fn downgrade(profile: ColorProfile) Color
     // Returns whether two colors are equal.
     + fn equals(other: Color) bool
+    // Parses a hex color string (`"#RRGGBB"`, `"RRGGBB"`, `"#RGB"`, or `"RGB"`).
+    + static fn from_hex(hex: String) ?Color
     // Standard ANSI green (color 2).
     + static fn green() Color
     // Returns a 256-color palette color (`0..255`).
@@ -666,9 +1049,19 @@ Returns an independent copy of this color.
 
 Standard ANSI cyan (color 6).
 
+#### downgrade
+
+Downgrades this color to fit within `profile` (`no_color`, `ansi16`, `ansi256`, or `truecolor`).
+
 #### equals
 
 Returns whether two colors are equal.
+
+#### from_hex
+
+Parses a hex color string (`"#RRGGBB"`, `"RRGGBB"`, `"#RGB"`, or `"RGB"`).
+
+Returns `null` if the string is not a valid 3- or 6-digit hexadecimal RGB color.
 
 #### green
 
@@ -766,6 +1159,9 @@ At least `n` cells.
     + x: uint
     // 0-based row.
     + y: uint
+
+    // Returns whether two cursor positions are equal.
+    + fn equals(other: CursorPos) bool
 }
 ```
 
@@ -780,6 +1176,75 @@ Hardware cursor position requested by a widget during rendering.
 #### y
 
 0-based row.
+
+#### equals
+
+Returns whether two cursor positions are equal.
+
+```js
+// Horizontal or vertical divider rule with an optional aligned label.
++ class Divider is Widget {
+    // Orientation (`Direction.horizontal` or `Direction.vertical`).
+    + direction: Direction
+    // Optional label drawn over a horizontal divider.
+    + label: String
+    // Horizontal alignment of `label`.
+    + label_alignment: Alignment
+    // Style applied to `label` (patched on top of `style`).
+    + label_style: Style
+    // Style applied to the divider line.
+    + style: Style
+    // Repeating rule character (defaults to `"─"` for horizontal, `"│"` for vertical when empty).
+    + symbol: String
+
+    // Creates a horizontal `Divider` with an optional `label`.
+    + static fn horizontal(label: String ("")) Divider
+    // Renders the divider rule into `buf`.
+    + fn render(area: Rect, buf: Buffer) void
+    // Creates a vertical `Divider`.
+    + static fn vertical() Divider
+}
+```
+
+### Divider
+
+Horizontal or vertical divider rule with an optional aligned label.
+
+#### direction
+
+Orientation (`Direction.horizontal` or `Direction.vertical`).
+
+#### label
+
+Optional label drawn over a horizontal divider.
+
+#### label_alignment
+
+Horizontal alignment of `label`.
+
+#### label_style
+
+Style applied to `label` (patched on top of `style`).
+
+#### style
+
+Style applied to the divider line.
+
+#### symbol
+
+Repeating rule character (defaults to `"─"` for horizontal, `"│"` for vertical when empty).
+
+#### horizontal
+
+Creates a horizontal `Divider` with an optional `label`.
+
+#### render
+
+Renders the divider rule into `buf`.
+
+#### vertical
+
+Creates a vertical `Divider`.
 
 ```js
 // A terminal input or lifecycle event.
@@ -824,22 +1289,35 @@ Returns whether this event is a `TickEvent`.
 ```js
 // Incremental ANSI/VT100/xterm/kitty terminal input byte stream parser.
 + class EventParser {
-    // Appends raw input bytes to the parser buffer.
+    // Maximum unread bytes retained in the internal input buffer (default 256 KiB).
+    + max_buffer_bytes: uint
+    // Maximum parameter bytes accepted in a single CSI sequence (default 256).
+    + max_csi_len: uint
+    // Maximum payload bytes accepted in a single skipped OSC/DCS/APC sequence (default 4 KiB).
+    + max_osc_len: uint
+    // Maximum bytes retained in a single bracketed paste payload (default 1 MiB).
+    + max_paste_bytes: uint
+
+    // Appends raw input bytes to the parser buffer, respecting `max_buffer_bytes`.
     + fn feed(bytes: local &[u8]) void
-    // Appends a string of raw input bytes to the parser buffer.
+    // Appends a string of raw input bytes to the parser buffer, respecting `max_buffer_bytes`.
     + fn feed_string(s: String) void
     // Flushes a standalone pending Escape byte (`0x1b`) as `Key.esc`.
     + fn flush_escape() ?(Event)
     // Returns whether unread bytes remain in the parser buffer.
     + fn has_pending() bool
-    // Creates a new empty `EventParser`.
+    // Creates a new empty `EventParser` with safe default DoS limits.
     + static fn new() EventParser
     // Decodes and returns the next complete `Event`, or `null` if more bytes are needed.
     + fn next() ?(Event)
     // Parses a complete byte slice into all decoded events, flushing any trailing bare ESC.
     + static fn parse_all(bytes: local &[u8]) Array[Event]
+    // Feeds `bytes` into this parser in bounded chunks and appends all complete decoded events into `out`. Preserves incomplete trailing sequences for subsequent calls.
+    + fn parse_into(bytes: local &[u8], out: Array[Event]) void
     // Parses a complete string of terminal input bytes into all decoded events.
     + static fn parse_string(s: String) Array[Event]
+    // Clears all buffered input and resets bracketed paste state.
+    + fn reset() void
 }
 ```
 
@@ -848,16 +1326,36 @@ Returns whether this event is a `TickEvent`.
 Incremental ANSI/VT100/xterm/kitty terminal input byte stream parser.
 
 Feed raw bytes as they arrive from the terminal with `feed()`, then drain complete
-events with `next()`. Call `flush_escape()` after a short read timeout to emit a
-standalone Escape key press.
+events with `next()`, or use `parse_into()` to reuse both parser and output array.
+Call `flush_escape()` after a short read timeout to emit a standalone Escape key press.
+
+Includes configurable DoS limits (`max_buffer_bytes`, `max_csi_len`, `max_osc_len`,
+`max_paste_bytes`) so malformed or unterminated escape sequences cannot exhaust memory
+or cause quadratic rescanning.
+
+#### max_buffer_bytes
+
+Maximum unread bytes retained in the internal input buffer (default 256 KiB).
+
+#### max_csi_len
+
+Maximum parameter bytes accepted in a single CSI sequence (default 256).
+
+#### max_osc_len
+
+Maximum payload bytes accepted in a single skipped OSC/DCS/APC sequence (default 4 KiB).
+
+#### max_paste_bytes
+
+Maximum bytes retained in a single bracketed paste payload (default 1 MiB).
 
 #### feed
 
-Appends raw input bytes to the parser buffer.
+Appends raw input bytes to the parser buffer, respecting `max_buffer_bytes`.
 
 #### feed_string
 
-Appends a string of raw input bytes to the parser buffer.
+Appends a string of raw input bytes to the parser buffer, respecting `max_buffer_bytes`.
 
 #### flush_escape
 
@@ -872,7 +1370,7 @@ Returns whether unread bytes remain in the parser buffer.
 
 #### new
 
-Creates a new empty `EventParser`.
+Creates a new empty `EventParser` with safe default DoS limits.
 
 #### next
 
@@ -882,9 +1380,18 @@ Decodes and returns the next complete `Event`, or `null` if more bytes are neede
 
 Parses a complete byte slice into all decoded events, flushing any trailing bare ESC.
 
+#### parse_into
+
+Feeds `bytes` into this parser in bounded chunks and appends all complete decoded
+events into `out`. Preserves incomplete trailing sequences for subsequent calls.
+
 #### parse_string
 
 Parses a complete string of terminal input bytes into all decoded events.
+
+#### reset
+
+Clears all buffered input and resets bracketed paste state.
 
 ```js
 // Drawing surface passed to the callback of `Terminal.draw()`.
@@ -942,7 +1449,7 @@ Requests that the terminal cursor be shown at `(x, y)` after this frame is drawn
     + gauge_style: Style
     // Custom centered label; when empty and `show_percent` is true, renders `"{pct}%"`.
     + label: String
-    // Fill ratio in `[0.0, 1.0]`.
+    // Fill ratio in `[0.0, 1.0]` (`NaN` and out-of-range values are clamped safely).
     + ratio: f64
     // Whether to display the percentage label when `label` is empty.
     + show_percent: bool
@@ -976,7 +1483,7 @@ Custom centered label; when empty and `show_percent` is true, renders `"{pct}%"`
 
 #### ratio
 
-Fill ratio in `[0.0, 1.0]`.
+Fill ratio in `[0.0, 1.0]` (`NaN` and out-of-range values are clamped safely).
 
 #### show_percent
 
@@ -1071,8 +1578,10 @@ Returns whether this is a Ctrl+character press matching `ch` (e.g. `'c'`).
 
     // Creates a horizontal (left-to-right) layout with `constraints`.
     + static fn horizontal(constraints: Array[Constraint]) Layout
-    // Computes child `Rect`s for every constraint within `area`.
+    // Computes child `Rect`s for every constraint within `area` and returns a newly allocated array.
     + fn split(area: Rect) Array[Rect]
+    // Computes child `Rect`s for every constraint within `area` into caller-provided `out`.
+    + fn split_into(area: Rect, out: Array[Rect]) void
     // Creates a vertical (top-to-bottom) layout with `constraints`.
     + static fn vertical(constraints: Array[Constraint]) Layout
     // Sets the gap in cells between adjacent slots and returns `this`.
@@ -1111,7 +1620,14 @@ Creates a horizontal (left-to-right) layout with `constraints`.
 
 #### split
 
-Computes child `Rect`s for every constraint within `area`.
+Computes child `Rect`s for every constraint within `area` and returns a newly allocated array.
+
+#### split_into
+
+Computes child `Rect`s for every constraint within `area` into caller-provided `out`.
+
+Clears `out` first and reuses internal scratch storage so steady-state per-frame
+layout calls perform zero heap allocations. All arithmetic is overflow-safe.
 
 #### vertical
 
@@ -1130,7 +1646,91 @@ Sets the outer margin and returns `this`.
 Sets a uniform outer margin on all four sides and returns `this`.
 
 ```js
-// Selectable scrollable list widget with highlight styling and automatic viewport tracking.
+// A single horizontal line composed of one or more styled `Span`s with optional alignment and base style.
++ class Line {
+    // Optional per-line alignment override (used by `Paragraph` when set).
+    + alignment: ?Alignment
+    // Ordered spans that make up this line.
+    + spans: Array[Span]
+    // Base style patched beneath every span in this line.
+    + style: Style
+
+    // Creates a `Line` from an array of `spans`.
+    + static fn new(spans: Array[Span] (.{})) Line
+    // Appends a `Span` with `text` and optional `style` and returns `this`.
+    + fn push(text: String, style: Style (.{})) Line
+    // Appends `span` to this line and returns `this`.
+    + fn push_span(span: Span) Line
+    // Creates a single-span unstyled `Line` from `text`.
+    + static fn raw(text: String) Line
+    // Creates a single-span styled `Line` from `text` and `style`.
+    + static fn styled(text: String, style: Style) Line
+    // Returns the concatenated plain text of all spans in this line.
+    + fn to_plain_string() String
+    // Returns the total terminal display width in columns of all spans in this line.
+    + fn width() uint
+    // Sets the line's horizontal alignment override and returns `this`.
+    + fn with_alignment(alignment: Alignment) Line
+    // Sets the line's base style and returns `this`.
+    + fn with_style(style: Style) Line
+}
+```
+
+### Line
+
+A single horizontal line composed of one or more styled `Span`s with optional alignment
+and base style.
+
+#### alignment
+
+Optional per-line alignment override (used by `Paragraph` when set).
+
+#### spans
+
+Ordered spans that make up this line.
+
+#### style
+
+Base style patched beneath every span in this line.
+
+#### new
+
+Creates a `Line` from an array of `spans`.
+
+#### push
+
+Appends a `Span` with `text` and optional `style` and returns `this`.
+
+#### push_span
+
+Appends `span` to this line and returns `this`.
+
+#### raw
+
+Creates a single-span unstyled `Line` from `text`.
+
+#### styled
+
+Creates a single-span styled `Line` from `text` and `style`.
+
+#### to_plain_string
+
+Returns the concatenated plain text of all spans in this line.
+
+#### width
+
+Returns the total terminal display width in columns of all spans in this line.
+
+#### with_alignment
+
+Sets the line's horizontal alignment override and returns `this`.
+
+#### with_style
+
+Sets the line's base style and returns `this`.
+
+```js
+// Selectable scrollable list widget with plain or rich-text items, highlight styling, and automatic viewport tracking.
 + class List is Widget {
     // Optional surrounding `Block`.
     + block: ?Block
@@ -1138,16 +1738,20 @@ Sets a uniform outer margin on all four sides and returns `this`.
     + highlight_style: Style
     // Prefix rendered before the selected item (unselected items are indented by its width).
     + highlight_symbol: String
-    // Display items.
+    // Plain-text display items (ignored when `rich_items` is non-empty).
     + items: Array[String]
     // First visible item index (automatically updated during `render()` to keep `selected` visible).
     + offset: uint
+    // Optional rich-text `Line` items (takes precedence over `items` when non-empty).
+    + rich_items: Array[Line]
     // Currently selected item index, or `null` for no selection.
     + selected: ?uint
     // Style applied to unselected items.
     + style: Style
 
-    // Creates a `List` containing `items`.
+    // Creates a `List` containing rich-text styled `Line` items.
+    + static fn from_lines(items: Array[Line]) List
+    // Creates a `List` containing plain-text `items`.
     + static fn new(items: Array[String]) List
     // Renders the visible slice of the list into `buf`.
     + fn render(area: Rect, buf: Buffer) void
@@ -1166,7 +1770,8 @@ Sets a uniform outer margin on all four sides and returns `this`.
 
 ### List
 
-Selectable scrollable list widget with highlight styling and automatic viewport tracking.
+Selectable scrollable list widget with plain or rich-text items, highlight styling,
+and automatic viewport tracking.
 
 #### block
 
@@ -1182,11 +1787,15 @@ Prefix rendered before the selected item (unselected items are indented by its w
 
 #### items
 
-Display items.
+Plain-text display items (ignored when `rich_items` is non-empty).
 
 #### offset
 
 First visible item index (automatically updated during `render()` to keep `selected` visible).
+
+#### rich_items
+
+Optional rich-text `Line` items (takes precedence over `items` when non-empty).
 
 #### selected
 
@@ -1196,9 +1805,13 @@ Currently selected item index, or `null` for no selection.
 
 Style applied to unselected items.
 
+#### from_lines
+
+Creates a `List` containing rich-text styled `Line` items.
+
 #### new
 
-Creates a `List` containing `items`.
+Creates a `List` containing plain-text `items`.
 
 #### render
 
@@ -1412,33 +2025,43 @@ Uniform padding on all four sides.
 Symmetric horizontal and vertical padding.
 
 ```js
-// Multi-line text widget supporting word wrapping, alignment, vertical scrolling, and an optional `Block`.
+// Multi-line text widget supporting plain text or rich-text `Line`s, word wrapping (preserving indentation and expanding tabs), alignment, vertical and horizontal scrolling, and an optional `Block`.
 + class Paragraph is Widget {
     // Horizontal alignment of each visual line.
     + alignment: Alignment
     // Optional surrounding `Block`.
     + block: ?Block
+    // Optional rich-text styled `Line`s (takes precedence over `text` when non-empty).
+    + lines: Array[Line]
     // Number of visual lines to skip from the top.
     + scroll: uint
-    // Style applied to the text.
+    // Number of display columns to skip from the left (horizontal scroll).
+    + scroll_x: uint
+    // Style applied to the text (or base style beneath `lines`).
     + style: Style
-    // Text content (may contain `\n` line breaks).
+    // Number of spaces used to expand tab (`\t`) characters (default `4`).
+    + tab_width: uint
+    // Plain text content (may contain `\n` line breaks). Ignored when `lines` is non-empty.
     + text: String
     // Whether lines wrap at word boundaries to fit the available width.
     + wrap: bool
 
-    // Creates a `Paragraph` with the given `text`.
+    // Creates a `Paragraph` from rich-text styled `Line`s.
+    + static fn from_lines(lines: Array[Line]) Paragraph
+    // Creates a `Paragraph` with the given plain `text`.
     + static fn new(text: String) Paragraph
     // Renders the paragraph into `buf` within `area`.
     + fn render(area: Rect, buf: Buffer) void
-    // Computes the wrapped visual lines for `max_width` columns.
+    // Computes all wrapped visual lines for `max_width` columns.
     + fn wrapped_lines(max_width: uint) Array[String]
 }
 ```
 
 ### Paragraph
 
-Multi-line text widget supporting word wrapping, alignment, vertical scrolling, and an optional `Block`.
+Multi-line text widget supporting plain text or rich-text `Line`s, word wrapping
+(preserving indentation and expanding tabs), alignment, vertical and horizontal scrolling,
+and an optional `Block`.
 
 #### alignment
 
@@ -1448,25 +2071,41 @@ Horizontal alignment of each visual line.
 
 Optional surrounding `Block`.
 
+#### lines
+
+Optional rich-text styled `Line`s (takes precedence over `text` when non-empty).
+
 #### scroll
 
 Number of visual lines to skip from the top.
 
+#### scroll_x
+
+Number of display columns to skip from the left (horizontal scroll).
+
 #### style
 
-Style applied to the text.
+Style applied to the text (or base style beneath `lines`).
+
+#### tab_width
+
+Number of spaces used to expand tab (`\t`) characters (default `4`).
 
 #### text
 
-Text content (may contain `\n` line breaks).
+Plain text content (may contain `\n` line breaks). Ignored when `lines` is non-empty.
 
 #### wrap
 
 Whether lines wrap at word boundaries to fit the available width.
 
+#### from_lines
+
+Creates a `Paragraph` from rich-text styled `Line`s.
+
 #### new
 
-Creates a `Paragraph` with the given `text`.
+Creates a `Paragraph` with the given plain `text`.
 
 #### render
 
@@ -1474,7 +2113,7 @@ Renders the paragraph into `buf` within `area`.
 
 #### wrapped_lines
 
-Computes the wrapped visual lines for `max_width` columns.
+Computes all wrapped visual lines for `max_width` columns.
 
 ```js
 // Emitted when text is pasted inside bracketed paste markers (`ESC[200~ ... ESC[201~`).
@@ -1504,10 +2143,12 @@ Pasted UTF-8 text.
     // Topmost row (0-based).
     + y: uint
 
-    // Returns the total number of cells (`width * height`).
+    // Returns the total number of cells (`width * height`, saturating on overflow).
     + fn area() uint
-    // Returns the exclusive bottom edge (`y + height`).
+    // Returns the exclusive bottom edge (`y + height`, saturating on overflow).
     + fn bottom() uint
+    // Returns a `Rect` of size `width` x `height` centered inside `this`, clamped to `this`.
+    + fn centered(width: uint, height: uint) Rect
     // Returns whether the cell `(x, y)` lies inside this rectangle.
     + fn contains(x: uint, y: uint) bool
     // Returns whether two rectangles have equal position and dimensions.
@@ -1522,7 +2163,7 @@ Pasted UTF-8 text.
     + fn is_empty() bool
     // Creates a `Rect` at `(x, y)` with the given `width` and `height`.
     + static fn new(x: uint, y: uint, width: uint, height: uint) Rect
-    // Returns the exclusive right edge (`x + width`).
+    // Returns the exclusive right edge (`x + width`, saturating on overflow).
     + fn right() uint
 }
 ```
@@ -1549,11 +2190,17 @@ Topmost row (0-based).
 
 #### area
 
-Returns the total number of cells (`width * height`).
+Returns the total number of cells (`width * height`, saturating on overflow).
 
 #### bottom
 
-Returns the exclusive bottom edge (`y + height`).
+Returns the exclusive bottom edge (`y + height`, saturating on overflow).
+
+#### centered
+
+Returns a `Rect` of size `width` x `height` centered inside `this`, clamped to `this`.
+
+Useful for positioning floating dialogs, modals, and popups.
 
 #### contains
 
@@ -1586,7 +2233,7 @@ Creates a `Rect` at `(x, y)` with the given `width` and `height`.
 
 #### right
 
-Returns the exclusive right edge (`x + width`).
+Returns the exclusive right edge (`x + width`, saturating on overflow).
 
 ```js
 // Emitted when the terminal dimensions change.
@@ -1609,6 +2256,279 @@ New height in rows.
 #### width
 
 New width in columns.
+
+```js
+// Vertical or horizontal scrollbar track + proportional thumb for scrollable widgets (`Paragraph`, `List`, `Table`).
++ class Scrollbar is Widget {
+    // Optional start arrow glyph (e.g. `"▲"` or `"◀"`).
+    + begin_symbol: String
+    // Total number of logical items/lines in the scrollable content.
+    + content_length: uint
+    // Optional end arrow glyph (e.g. `"▼"` or `"▶"`).
+    + end_symbol: String
+    // Orientation (`Direction.vertical` or `Direction.horizontal`).
+    + orientation: Direction
+    // Current scroll offset (0-based index of the first visible item/line).
+    + position: uint
+    // Style for the thumb indicator.
+    + thumb_style: Style
+    // Thumb foreground glyph (defaults to `"█"`).
+    + thumb_symbol: String
+    // Style for the track and optional arrow caps.
+    + track_style: Style
+    // Track background glyph (defaults to `"│"` for vertical or `"─"` for horizontal when empty).
+    + track_symbol: String
+    // Visible viewport size in items/lines (`0` defaults to the rendered track length).
+    + viewport_length: uint
+
+    // Creates a horizontal `Scrollbar` for `content_length` columns scrolled to `position`.
+    + static fn horizontal(content_length: uint, position: uint (0)) Scrollbar
+    // Renders the scrollbar track and proportional thumb into `buf`.
+    + fn render(area: Rect, buf: Buffer) void
+    // Creates a vertical `Scrollbar` for `content_length` items scrolled to `position`.
+    + static fn vertical(content_length: uint, position: uint (0)) Scrollbar
+}
+```
+
+### Scrollbar
+
+Vertical or horizontal scrollbar track + proportional thumb for scrollable widgets
+(`Paragraph`, `List`, `Table`).
+
+#### begin_symbol
+
+Optional start arrow glyph (e.g. `"▲"` or `"◀"`).
+
+#### content_length
+
+Total number of logical items/lines in the scrollable content.
+
+#### end_symbol
+
+Optional end arrow glyph (e.g. `"▼"` or `"▶"`).
+
+#### orientation
+
+Orientation (`Direction.vertical` or `Direction.horizontal`).
+
+#### position
+
+Current scroll offset (0-based index of the first visible item/line).
+
+#### thumb_style
+
+Style for the thumb indicator.
+
+#### thumb_symbol
+
+Thumb foreground glyph (defaults to `"█"`).
+
+#### track_style
+
+Style for the track and optional arrow caps.
+
+#### track_symbol
+
+Track background glyph (defaults to `"│"` for vertical or `"─"` for horizontal when empty).
+
+#### viewport_length
+
+Visible viewport size in items/lines (`0` defaults to the rendered track length).
+
+#### horizontal
+
+Creates a horizontal `Scrollbar` for `content_length` columns scrolled to `position`.
+
+#### render
+
+Renders the scrollbar track and proportional thumb into `buf`.
+
+#### vertical
+
+Creates a vertical `Scrollbar` for `content_length` items scrolled to `position`.
+
+```js
+// A styled text segment used to compose multi-style `Line`s.
++ struct Span {
+    // Visual style applied to this span.
+    + style: Style
+    // UTF-8 text content of this span.
+    + text: String
+
+    // Returns whether two spans have equal text and style.
+    + fn equals(other: Span) bool
+    // Creates an unstyled `Span` from `text`.
+    + static fn raw(text: String) Span
+    // Creates a styled `Span` with `text` and `style`.
+    + static fn styled(text: String, style: Style) Span
+    // Returns the terminal display width in columns of this span's text.
+    + fn width() uint
+    // Returns a copy of this span with `style` applied.
+    + fn with_style(style: Style) Span
+}
+```
+
+### Span
+
+A styled text segment used to compose multi-style `Line`s.
+
+#### style
+
+Visual style applied to this span.
+
+#### text
+
+UTF-8 text content of this span.
+
+#### equals
+
+Returns whether two spans have equal text and style.
+
+#### raw
+
+Creates an unstyled `Span` from `text`.
+
+#### styled
+
+Creates a styled `Span` with `text` and `style`.
+
+#### width
+
+Returns the terminal display width in columns of this span's text.
+
+#### with_style
+
+Returns a copy of this span with `style` applied.
+
+```js
+// Compact inline bar sparkline using Unicode 1/8th vertical blocks (`▁▂▃▄▅▆▇█`).
++ class Sparkline is Widget {
+    // Optional surrounding `Block`.
+    + block: ?Block
+    // Non-negative data samples rendered left-to-right (one column per sample).
+    + data: Array[uint]
+    // Explicit maximum scale (`0` auto-scales to the largest value in `data`).
+    + max_value: uint
+    // Style for the sparkline bars.
+    + style: Style
+
+    // Creates a `Sparkline` from `data`.
+    + static fn new(data: Array[uint]) Sparkline
+    // Renders the sparkline into `buf` (supports both single-row and multi-row heights).
+    + fn render(area: Rect, buf: Buffer) void
+}
+```
+
+### Sparkline
+
+Compact inline bar sparkline using Unicode 1/8th vertical blocks (`▁▂▃▄▅▆▇█`).
+
+#### block
+
+Optional surrounding `Block`.
+
+#### data
+
+Non-negative data samples rendered left-to-right (one column per sample).
+
+#### max_value
+
+Explicit maximum scale (`0` auto-scales to the largest value in `data`).
+
+#### style
+
+Style for the sparkline bars.
+
+#### new
+
+Creates a `Sparkline` from `data`.
+
+#### render
+
+Renders the sparkline into `buf` (supports both single-row and multi-row heights).
+
+```js
+// Animated activity spinner widget designed to advance on `TickEvent`.
++ class Spinner is Widget {
+    // Current animation frame index.
+    + frame_index: uint
+    // Animation frames cycled on each `tick()` call.
+    + frames: Array[String]
+    // Optional status label displayed after the spinner glyph.
+    + label: String
+    // Style applied to `label`.
+    + label_style: Style
+    // Style applied to the spinner glyph.
+    + style: Style
+
+    // Creates a smooth arc spinner (`◜◠◝◞◡◟`) with an optional `label`.
+    + static fn arc(label: String ("")) Spinner
+    // Returns the currently active frame symbol.
+    + fn current_frame() String
+    // Creates a Braille-dots spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) with an optional `label`.
+    + static fn dots(label: String ("")) Spinner
+    // Creates an ASCII line spinner (`-`, `\`, `|`, `/`) with an optional `label`.
+    + static fn line(label: String ("")) Spinner
+    // Creates a custom spinner with explicit `frames` and optional `label`.
+    + static fn new(frames: Array[String], label: String ("")) Spinner
+    // Renders the spinner glyph and optional label into `buf`.
+    + fn render(area: Rect, buf: Buffer) void
+    // Advances the animation by one frame.
+    + fn tick() void
+}
+```
+
+### Spinner
+
+Animated activity spinner widget designed to advance on `TickEvent`.
+
+#### frame_index
+
+Current animation frame index.
+
+#### frames
+
+Animation frames cycled on each `tick()` call.
+
+#### label
+
+Optional status label displayed after the spinner glyph.
+
+#### label_style
+
+Style applied to `label`.
+
+#### style
+
+Style applied to the spinner glyph.
+
+#### arc
+
+Creates a smooth arc spinner (`◜◠◝◞◡◟`) with an optional `label`.
+
+#### current_frame
+
+Returns the currently active frame symbol.
+
+#### dots
+
+Creates a Braille-dots spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) with an optional `label`.
+
+#### line
+
+Creates an ASCII line spinner (`-`, `\`, `|`, `/`) with an optional `label`.
+
+#### new
+
+Creates a custom spinner with explicit `frames` and optional `label`.
+
+#### render
+
+Renders the spinner glyph and optional label into `buf`.
+
+#### tick
+
+Advances the animation by one frame.
 
 ```js
 // Visual attributes for a terminal cell: foreground, background, and text modifiers.
@@ -1634,12 +2554,16 @@ New width in columns.
     + fn clone() Style
     // Returns an unstyled default `Style`.
     + static fn default() Style
+    // Returns a copy of this style with colors downgraded to `profile`.
+    + fn downgrade(profile: ColorProfile) Style
     // Returns whether two styles have identical colors and modifiers.
     + fn equals(other: Style) bool
     // Returns whether every attribute is at its default value.
     + fn is_default() bool
     // Overlays non-default attributes of `other` onto `this` and returns the result.
     + fn patch(other: Style) Style
+    // Returns the full ANSI SGR reset-and-apply sequence for this style as a `String`.
+    + fn to_sgr() String
     // Returns a copy with `bg` set to `color`.
     + fn with_bg(color: Color) Style
     // Returns a copy with `bold` set.
@@ -1660,6 +2584,14 @@ New width in columns.
     + fn write_sgr(out: ByteBuffer) void
     // Writes the minimal ANSI SGR sequence transitioning from `prev` to `this`.
     + fn write_sgr_diff(prev: Style, out: ByteBuffer) void
+    // Writes the minimal ANSI SGR transition from `prev` to `this`, downgrading colors to `profile`.
+    + fn write_sgr_diff_for(prev: Style, out: ByteBuffer, profile: ColorProfile) void
+    // Streams the minimal ANSI SGR transition from `prev` to `this` into an `io.Writer`.
+    + fn write_sgr_diff_into(prev: Style, out: Writer) void !io:IoError
+    // Writes a full ANSI SGR sequence for this style downgraded to `profile` into `out`.
+    + fn write_sgr_for(out: ByteBuffer, profile: ColorProfile) void
+    // Streams a full ANSI SGR reset-and-apply sequence for this style into an `io.Writer`.
+    + fn write_sgr_into(out: Writer) void !io:IoError
 }
 ```
 
@@ -1707,6 +2639,10 @@ Returns an independent copy of this style.
 
 Returns an unstyled default `Style`.
 
+#### downgrade
+
+Returns a copy of this style with colors downgraded to `profile`.
+
 #### equals
 
 Returns whether two styles have identical colors and modifiers.
@@ -1718,6 +2654,10 @@ Returns whether every attribute is at its default value.
 #### patch
 
 Overlays non-default attributes of `other` onto `this` and returns the result.
+
+#### to_sgr
+
+Returns the full ANSI SGR reset-and-apply sequence for this style as a `String`.
 
 #### with_bg
 
@@ -1761,11 +2701,29 @@ Writes the minimal ANSI SGR sequence transitioning from `prev` to `this`.
 
 Writes nothing when `this == prev`.
 
+#### write_sgr_diff_for
+
+Writes the minimal ANSI SGR transition from `prev` to `this`, downgrading colors to `profile`.
+
+#### write_sgr_diff_into
+
+Streams the minimal ANSI SGR transition from `prev` to `this` into an `io.Writer`.
+
+#### write_sgr_for
+
+Writes a full ANSI SGR sequence for this style downgraded to `profile` into `out`.
+
+#### write_sgr_into
+
+Streams a full ANSI SGR reset-and-apply sequence for this style into an `io.Writer`.
+
 ```js
-// Tabular data widget with column headers, `Constraint` column widths, row selection, and automatic vertical scrolling.
+// Tabular data widget with column headers, `Constraint` column widths, per-column alignment, row selection, and automatic vertical scrolling.
 + class Table is Widget {
     // Optional surrounding `Block`.
     + block: ?Block
+    // Optional per-column horizontal alignment (defaults to `Alignment.left` for unspecified columns).
+    + column_alignments: Array[Alignment]
     // Columns of spacing between adjacent table columns.
     + column_spacing: uint
     // Style for the header row.
@@ -1791,6 +2749,10 @@ Writes nothing when `this == prev`.
     + fn render(area: Rect, buf: Buffer) void
     // Sets the selected row index.
     + fn select(index: ?uint) void
+    // Selects the first row.
+    + fn select_first() void
+    // Selects the last row.
+    + fn select_last() void
     // Selects the next row (clamped to the last row).
     + fn select_next() void
     // Selects the previous row (clamped to 0).
@@ -1800,12 +2762,16 @@ Writes nothing when `this == prev`.
 
 ### Table
 
-Tabular data widget with column headers, `Constraint` column widths, row selection,
-and automatic vertical scrolling.
+Tabular data widget with column headers, `Constraint` column widths, per-column alignment,
+row selection, and automatic vertical scrolling.
 
 #### block
 
 Optional surrounding `Block`.
+
+#### column_alignments
+
+Optional per-column horizontal alignment (defaults to `Alignment.left` for unspecified columns).
 
 #### column_spacing
 
@@ -1855,6 +2821,14 @@ Renders the table headers and visible rows into `buf`.
 
 Sets the selected row index.
 
+#### select_first
+
+Selects the first row.
+
+#### select_last
+
+Selects the last row.
+
 #### select_next
 
 Selects the next row (clamped to the last row).
@@ -1864,7 +2838,7 @@ Selects the next row (clamped to the last row).
 Selects the previous row (clamped to 0).
 
 ```js
-// Horizontal tab bar widget with customizable divider and active tab highlight style.
+// Horizontal tab bar widget with customizable divider, active tab highlight style, and automatic overflow scrolling to keep the selected tab visible.
 + class Tabs is Widget {
     // Optional surrounding `Block`.
     + block: ?Block
@@ -1872,6 +2846,8 @@ Selects the previous row (clamped to 0).
     + divider: String
     // Style for the active tab.
     + highlight_style: Style
+    // First visible tab index (automatically adjusted during `render()` when tabs overflow).
+    + offset: uint
     // Index of the active tab.
     + selected: uint
     // Style for inactive tabs and dividers.
@@ -1881,8 +2857,10 @@ Selects the previous row (clamped to 0).
 
     // Creates a `Tabs` bar from `titles`.
     + static fn new(titles: Array[String]) Tabs
-    // Renders the tab bar into `buf`.
+    // Renders the tab bar into `buf`, scrolling `offset` automatically if the selected tab would overflow the available width.
     + fn render(area: Rect, buf: Buffer) void
+    // Selects tab `index` (clamped to the last tab if out of range).
+    + fn select(index: uint) void
     // Selects the next tab (wrapping around).
     + fn select_next() void
     // Selects the previous tab (wrapping around).
@@ -1892,7 +2870,8 @@ Selects the previous row (clamped to 0).
 
 ### Tabs
 
-Horizontal tab bar widget with customizable divider and active tab highlight style.
+Horizontal tab bar widget with customizable divider, active tab highlight style,
+and automatic overflow scrolling to keep the selected tab visible.
 
 #### block
 
@@ -1905,6 +2884,10 @@ Separator drawn between tabs.
 #### highlight_style
 
 Style for the active tab.
+
+#### offset
+
+First visible tab index (automatically adjusted during `render()` when tabs overflow).
 
 #### selected
 
@@ -1924,7 +2907,12 @@ Creates a `Tabs` bar from `titles`.
 
 #### render
 
-Renders the tab bar into `buf`.
+Renders the tab bar into `buf`, scrolling `offset` automatically if the selected tab
+would overflow the available width.
+
+#### select
+
+Selects tab `index` (clamped to the last tab if out of range).
 
 #### select_next
 
@@ -1935,7 +2923,7 @@ Selects the next tab (wrapping around).
 Selects the previous tab (wrapping around).
 
 ```js
-// Double-buffered terminal controller that manages raw mode, screen modes, and diffed rendering.
+// Double-buffered terminal controller that manages raw mode, screen modes, synchronized output, color profiles, and diffed rendering.
 + class Terminal {
     // Whether the alternate screen buffer is currently active.
     ~ alt_screen: bool
@@ -1943,6 +2931,8 @@ Selects the previous tab (wrapping around).
     + backend: Backend
     // Whether `close()` has been called.
     ~ closed: bool
+    // Active color profile used to downgrade RGB/256 colors during diff rendering.
+    + color_profile: ColorProfile
     // Whether the hardware cursor is currently hidden.
     ~ cursor_hidden: bool
     // Whether SGR 1006 mouse tracking is currently enabled.
@@ -1951,23 +2941,29 @@ Selects the previous tab (wrapping around).
     ~ paste_enabled: bool
     // Whether raw mode is currently enabled.
     ~ raw_mode: bool
+    // Whether to wrap each non-empty `draw()` flush in DEC Mode 2026 synchronized output (`ESC[?2026h` ... `ESC[?2026l`) to prevent screen tearing/flicker.
+    + synchronized_output: bool
 
     // Returns the last rendered `Buffer` (useful for inspecting output in tests).
     + get buffer: Buffer
     // Marks the terminal dirty so the next `draw()` clears the screen and performs a full redraw.
     + fn clear() void
-    // Restores every terminal mode enabled on this instance (mouse, paste, cursor, alternate screen, style reset, and raw mode). Safe to call multiple times or in `defer`.
+    // Restores every terminal mode enabled on this instance (mouse, paste, cursor shape, cursor, alternate screen, style reset, and raw mode). Safe to call multiple times or in `defer`.
     + fn close() void
     // Disables bracketed paste mode (`ESC[?2004l`).
     + fn disable_bracketed_paste() void !TuiError
     // Disables SGR 1006 mouse tracking.
     + fn disable_mouse() void !TuiError
+    // Disables DEC Mode 2026 synchronized output framing during `draw()`.
+    + fn disable_synchronized_output() void
     // Renders one frame through `render_fn`, diffs against the previous frame, and flushes only the changed cells and minimal ANSI style transitions in a single write.
     + fn draw(render_fn: fn(Frame)()) void !TuiError
     // Enables bracketed paste mode (`ESC[?2004h`).
     + fn enable_bracketed_paste() void !TuiError
     // Enables SGR 1006 mouse press/release/drag/scroll reporting.
     + fn enable_mouse() void !TuiError
+    // Enables DEC Mode 2026 synchronized output framing during `draw()`.
+    + fn enable_synchronized_output() void
     // Switches to the alternate screen buffer (`ESC[?1049h`).
     + fn enter_alt_screen() void !TuiError
     // Enables raw mode on the backend.
@@ -1982,20 +2978,29 @@ Selects the previous tab (wrapping around).
     + static fn new(backend: Backend) Terminal
     // Waits up to `timeout_ms` milliseconds for the next event from the backend.
     + fn read_event(timeout_ms: uint (0)) ?(Event) !TuiError
-    // Convenience setup: enters raw mode, alternate screen, hides cursor, and enables bracketed paste. Pair with `defer term.close()`.
+    // Re-enters all terminal modes that were active prior to `suspend()` and forces a full redraw.
+    + fn resume() void !TuiError
+    // Sets the hardware terminal cursor shape via DECSCUSR (`CSI Ps SP q`).
+    + fn set_cursor_shape(shape: CursorShape) void !TuiError
+    // Sets the terminal window title via OSC 2 (`ESC]2;<title>BEL`).
+    + fn set_title(title: String) void !TuiError
+    // Convenience setup: enters raw mode, alternate screen, hides cursor, enables bracketed paste, and enables DEC 2026 synchronized output. Pair with `defer term.close()`.
     + fn setup(mouse: bool (false)) void !TuiError
     // Shows the hardware cursor (`ESC[?25h`).
     + fn show_cursor() void !TuiError
     // Returns the current terminal dimensions `(width, height)`.
     + fn size() (uint, uint)
-    // Creates a `Terminal` backed by a real `AnsiBackend` on stdio.
+    // Creates a `Terminal` backed by a real `AnsiBackend` on stdio with automatic `ColorProfile` detection.
     + static fn stdio() Terminal
+    // Temporarily restores the terminal to cooked/primary mode (e.g. before shelling out to an external editor or handling Ctrl+Z). Call `resume()` to restore all TUI modes and trigger a full redraw.
+    + fn suspend() void !TuiError
 }
 ```
 
 ### Terminal
 
-Double-buffered terminal controller that manages raw mode, screen modes, and diffed rendering.
+Double-buffered terminal controller that manages raw mode, screen modes, synchronized output,
+color profiles, and diffed rendering.
 
 Always pair terminal setup with `defer term.close()` so the user's shell is restored cleanly.
 
@@ -2010,6 +3015,10 @@ Underlying terminal backend.
 #### closed
 
 Whether `close()` has been called.
+
+#### color_profile
+
+Active color profile used to downgrade RGB/256 colors during diff rendering.
 
 #### cursor_hidden
 
@@ -2027,6 +3036,11 @@ Whether bracketed paste mode is currently enabled.
 
 Whether raw mode is currently enabled.
 
+#### synchronized_output
+
+Whether to wrap each non-empty `draw()` flush in DEC Mode 2026 synchronized output
+(`ESC[?2026h` ... `ESC[?2026l`) to prevent screen tearing/flicker.
+
 #### buffer
 
 Returns the last rendered `Buffer` (useful for inspecting output in tests).
@@ -2037,7 +3051,7 @@ Marks the terminal dirty so the next `draw()` clears the screen and performs a f
 
 #### close
 
-Restores every terminal mode enabled on this instance (mouse, paste, cursor,
+Restores every terminal mode enabled on this instance (mouse, paste, cursor shape, cursor,
 alternate screen, style reset, and raw mode). Safe to call multiple times or in `defer`.
 
 #### disable_bracketed_paste
@@ -2048,10 +3062,16 @@ Disables bracketed paste mode (`ESC[?2004l`).
 
 Disables SGR 1006 mouse tracking.
 
+#### disable_synchronized_output
+
+Disables DEC Mode 2026 synchronized output framing during `draw()`.
+
 #### draw
 
 Renders one frame through `render_fn`, diffs against the previous frame, and flushes
 only the changed cells and minimal ANSI style transitions in a single write.
+
+Uses O(1) double-buffer swapping with zero per-frame buffer copies.
 
 #### enable_bracketed_paste
 
@@ -2060,6 +3080,10 @@ Enables bracketed paste mode (`ESC[?2004h`).
 #### enable_mouse
 
 Enables SGR 1006 mouse press/release/drag/scroll reporting.
+
+#### enable_synchronized_output
+
+Enables DEC Mode 2026 synchronized output framing during `draw()`.
 
 #### enter_alt_screen
 
@@ -2091,10 +3115,26 @@ Waits up to `timeout_ms` milliseconds for the next event from the backend.
 
 Automatically marks the buffers for a full redraw when a `ResizeEvent` arrives.
 
+#### resume
+
+Re-enters all terminal modes that were active prior to `suspend()` and forces a full redraw.
+
+#### set_cursor_shape
+
+Sets the hardware terminal cursor shape via DECSCUSR (`CSI Ps SP q`).
+
+Automatically reset to `.default_shape` on `close()`.
+
+#### set_title
+
+Sets the terminal window title via OSC 2 (`ESC]2;<title>BEL`).
+
+Strips all C0/DEL/C1 control characters (including ESC and BEL) from `title`.
+
 #### setup
 
-Convenience setup: enters raw mode, alternate screen, hides cursor, and enables
-bracketed paste. Pair with `defer term.close()`.
+Convenience setup: enters raw mode, alternate screen, hides cursor, enables bracketed paste,
+and enables DEC 2026 synchronized output. Pair with `defer term.close()`.
 
 #### show_cursor
 
@@ -2106,7 +3146,14 @@ Returns the current terminal dimensions `(width, height)`.
 
 #### stdio
 
-Creates a `Terminal` backed by a real `AnsiBackend` on stdio.
+Creates a `Terminal` backed by a real `AnsiBackend` on stdio with automatic
+`ColorProfile` detection.
+
+#### suspend
+
+Temporarily restores the terminal to cooked/primary mode (e.g. before shelling out to
+an external editor or handling Ctrl+Z). Call `resume()` to restore all TUI modes and
+trigger a full redraw.
 
 ```js
 // In-memory headless terminal backend for deterministic testing of rendering, diffs, events, resizing, and widgets without a real TTY.
@@ -2122,15 +3169,19 @@ Creates a `Terminal` backed by a real `AnsiBackend` on stdio.
     + fn clear_output() void
     // Marks simulated raw mode as active.
     + fn enter_raw_mode() void !TuiError
+    // Flushes a standalone pending Escape byte (`0x1b`) into the event queue if present.
+    + fn flush_escape() void
     // Marks simulated raw mode as inactive.
     + fn leave_raw_mode() void !TuiError
     // Creates a `TestBackend` of `width` columns by `height` rows.
     + static fn new(width: uint, height: uint) TestBackend
+    // Feeds raw ANSI input bytes through the persistent `EventParser` and queues all complete decoded events. Supports chunked escape sequences and UTF-8 across multiple calls.
+    + fn push_bytes(bytes: local &[u8]) void
     // Queues a typed `Event` to be returned by `read_event()`.
     + fn push_event(ev: Event) void
-    // Feeds raw ANSI input bytes through `EventParser` and queues all decoded events.
+    // Feeds a string of raw ANSI input bytes through the persistent `EventParser` and queues all complete decoded events. Supports chunked input across multiple calls.
     + fn push_input(raw: String) void
-    // Pops the next queued event, or returns `null` if the queue is empty.
+    // Pops the next queued event, or flushes any pending standalone ESC, or returns `null`.
     + fn read_event(_timeout_ms: uint) ?(Event) !TuiError
     // Changes the simulated terminal size and queues a `ResizeEvent`.
     + fn resize(width: uint, height: uint) void
@@ -2170,6 +3221,10 @@ Clears the captured output buffer.
 
 Marks simulated raw mode as active.
 
+#### flush_escape
+
+Flushes a standalone pending Escape byte (`0x1b`) into the event queue if present.
+
 #### leave_raw_mode
 
 Marks simulated raw mode as inactive.
@@ -2178,17 +3233,23 @@ Marks simulated raw mode as inactive.
 
 Creates a `TestBackend` of `width` columns by `height` rows.
 
+#### push_bytes
+
+Feeds raw ANSI input bytes through the persistent `EventParser` and queues all complete
+decoded events. Supports chunked escape sequences and UTF-8 across multiple calls.
+
 #### push_event
 
 Queues a typed `Event` to be returned by `read_event()`.
 
 #### push_input
 
-Feeds raw ANSI input bytes through `EventParser` and queues all decoded events.
+Feeds a string of raw ANSI input bytes through the persistent `EventParser` and queues
+all complete decoded events. Supports chunked input across multiple calls.
 
 #### read_event
 
-Pops the next queued event, or returns `null` if the queue is empty.
+Pops the next queued event, or flushes any pending standalone ESC, or returns `null`.
 
 #### resize
 
@@ -2211,7 +3272,7 @@ Captures written ANSI output bytes into the in-memory output buffer.
 Returns all captured output written so far as a string without clearing it.
 
 ```js
-// Editable single-line UTF-8 text input widget with cursor navigation, horizontal scrolling, placeholder text, and built-in key and paste handlers.
+// Editable single-line UTF-8 text input widget with cursor navigation, word navigation, horizontal scrolling, optional password masking, max length limit, placeholder text, and built-in key and paste handlers.
 + class TextInput is Widget {
     // Optional surrounding `Block`.
     + block: ?Block
@@ -2221,6 +3282,10 @@ Returns all captured output written so far as a string without clearing it.
     + cursor_style: Style
     // Whether the input is focused and should display its cursor.
     + focused: bool
+    // Optional password masking symbol (e.g. `"*"` or `"•"`); `null` renders actual characters.
+    + mask: ?String
+    // Optional maximum length in Unicode codepoints (`0` means unlimited).
+    + max_length: uint
     // Placeholder text displayed when `value` is empty.
     + placeholder: String
     // Style for `placeholder` text.
@@ -2236,23 +3301,24 @@ Returns all captured output written so far as a string without clearing it.
     + fn clear() void
     // Returns the screen coordinates `(x, y)` of the input cursor within `area`, suitable for `frame.set_cursor(pos.x, pos.y)`.
     + fn cursor_screen_pos(area: Rect) CursorPos
-    // Handles a `KeyEvent` (typing, Backspace, Delete, Left/Right, Home/End, Ctrl+A/E/U/K/W).
+    // Handles a `KeyEvent` (typing, Backspace, Delete, Left/Right, Ctrl+Left/Ctrl+Right, Alt+B/Alt+F, Home/End, Ctrl+A/E/U/K/W).
     + fn handle_key(ev: KeyEvent) bool
-    // Inserts pasted text at the cursor, replacing line breaks with spaces.
+    // Inserts pasted text at the cursor, collapsing CRLF/CR/LF/TAB into single spaces, stripping other control characters (including ESC), and respecting `max_length`.
     + fn handle_paste(ev: PasteEvent) void
     // Creates an empty `TextInput` with an optional `placeholder`.
     + static fn new(placeholder: String ("")) TextInput
-    // Renders the input value (or placeholder) and cursor highlight into `buf`.
+    // Renders the input value (or masked characters / placeholder) and cursor highlight into `buf`.
     + fn render(area: Rect, buf: Buffer) void
-    // Replaces the text content and moves the cursor to the end.
+    // Replaces the text content (clamped to `max_length` if set) and moves the cursor to the end.
     + fn set_value(text: String) void
 }
 ```
 
 ### TextInput
 
-Editable single-line UTF-8 text input widget with cursor navigation, horizontal scrolling,
-placeholder text, and built-in key and paste handlers.
+Editable single-line UTF-8 text input widget with cursor navigation, word navigation,
+horizontal scrolling, optional password masking, max length limit, placeholder text,
+and built-in key and paste handlers.
 
 #### block
 
@@ -2269,6 +3335,14 @@ Style applied to the cursor cell when `focused` is true.
 #### focused
 
 Whether the input is focused and should display its cursor.
+
+#### mask
+
+Optional password masking symbol (e.g. `"*"` or `"•"`); `null` renders actual characters.
+
+#### max_length
+
+Optional maximum length in Unicode codepoints (`0` means unlimited).
 
 #### placeholder
 
@@ -2301,13 +3375,15 @@ Returns the screen coordinates `(x, y)` of the input cursor within `area`, suita
 
 #### handle_key
 
-Handles a `KeyEvent` (typing, Backspace, Delete, Left/Right, Home/End, Ctrl+A/E/U/K/W).
+Handles a `KeyEvent` (typing, Backspace, Delete, Left/Right, Ctrl+Left/Ctrl+Right,
+Alt+B/Alt+F, Home/End, Ctrl+A/E/U/K/W).
 
 Returns `true` if the event was handled.
 
 #### handle_paste
 
-Inserts pasted text at the cursor, replacing line breaks with spaces.
+Inserts pasted text at the cursor, collapsing CRLF/CR/LF/TAB into single spaces,
+stripping other control characters (including ESC), and respecting `max_length`.
 
 #### new
 
@@ -2315,11 +3391,11 @@ Creates an empty `TextInput` with an optional `placeholder`.
 
 #### render
 
-Renders the input value (or placeholder) and cursor highlight into `buf`.
+Renders the input value (or masked characters / placeholder) and cursor highlight into `buf`.
 
 #### set_value
 
-Replaces the text content and moves the cursor to the end.
+Replaces the text content (clamped to `max_length` if set) and moves the cursor to the end.
 
 ```js
 // Emitted periodically by `run_app` when a tick interval elapses.

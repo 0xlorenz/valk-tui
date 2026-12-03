@@ -92,6 +92,7 @@
     + gap: uint (0)
     /// Outer margin inset before splitting.
     + margin: Margin (.{})
+    scratch_sizes: Array[uint] (.{})
 
     /// Creates a horizontal (left-to-right) layout with `constraints`.
     + static fn horizontal(constraints: Array[Constraint]) Layout {
@@ -121,18 +122,29 @@
         return this
     }
 
-    /// Computes child `Rect`s for every constraint within `area`.
+    /// Computes child `Rect`s for every constraint within `area` and returns a newly allocated array.
     + fn split(area: Rect) Array[Rect] {
+        let out = Array[Rect].new(this.constraints.length)
+        this.split_into(area, out)
+        return out
+    }
+
+    /// Computes child `Rect`s for every constraint within `area` into caller-provided `out`.
+    ///
+    /// Clears `out` first and reuses internal scratch storage so steady-state per-frame
+    /// layout calls perform zero heap allocations. All arithmetic is overflow-safe.
+    + fn split_into(area: Rect, out: Array[Rect]) {
+        out.clear()
         let count = this.constraints.length
-        let out = Array[Rect].new(count)
-        if count == 0 : return out
+        if count == 0 : return
 
         let inner = area.inner_margins(this.margin.top, this.margin.right, this.margin.bottom, this.margin.left)
         let total_space = this.direction == .horizontal ? inner.width : inner.height
-        let total_gaps = this.gap * (count - 1)
+        let total_gaps = sat_mul(this.gap, count - 1)
         let avail = total_space > total_gaps ? total_space - total_gaps : 0
 
-        let sizes = Array[uint].new(count)
+        let sizes = this.scratch_sizes
+        sizes.clear()
         let i: uint = 0
         while i < count {
             sizes.append(0)
@@ -150,7 +162,8 @@
                 want = c.value
             } else if c.kind == .percent {
                 let pct = c.value > 100 ? 100 : c.value
-                want = (avail * pct) / 100
+                // Overflow-free exact floor(avail * pct / 100)
+                want = (avail / 100) * pct + ((avail % 100) * pct) / 100
             } else if c.kind == .min {
                 want = c.value
             }
@@ -203,7 +216,7 @@
         i = 0
         while i < count {
             let c = this.constraints[i]
-            if c.kind == .fill : total_weight += c.value
+            if c.kind == .fill : total_weight = sat_add(total_weight, c.value)
             i++
         }
 
@@ -214,7 +227,15 @@
             while i < count {
                 let c = this.constraints[i]
                 if c.kind == .fill && c.value > 0 {
-                    let add = (pool * c.value) / total_weight
+                    let add: uint = 0
+                    if pool <= uint.$max / c.value {
+                        add = (pool * c.value) / total_weight
+                    } else {
+                        let ratio = c.value.to(f64) / total_weight.to(f64)
+                        add = (pool.to(f64) * ratio).to(uint)
+                    }
+                    let room = pool - distributed
+                    if add > room : add = room
                     sizes[i] = sizes[i] + add
                     distributed += add
                 }
@@ -269,9 +290,8 @@
             } else {
                 out.append(Rect.new(inner.x, cursor, inner.width, sz))
             }
-            cursor += sz + this.gap
+            cursor = sat_add(cursor, sat_add(sz, this.gap))
             i++
         }
-        return out
     }
 }

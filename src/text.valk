@@ -1,0 +1,105 @@
+
+/// A styled text segment used to compose multi-style `Line`s.
++ struct Span {
+    /// UTF-8 text content of this span.
+    + text: String ("")
+    /// Visual style applied to this span.
+    + style: Style (.{})
+
+    /// Creates an unstyled `Span` from `text`.
+    + static fn raw(text: String) Span {
+        return Span { text: text }
+    }
+
+    /// Creates a styled `Span` with `text` and `style`.
+    + static fn styled(text: String, style: Style) Span {
+        return Span { text: text, style: style }
+    }
+
+    /// Returns a copy of this span with `style` applied.
+    + fn with_style(style: Style) Span {
+        return Span { text: this.text, style: style.clone() }
+    }
+
+    /// Returns the terminal display width in columns of this span's text.
+    + fn width() uint {
+        return string_width(this.text)
+    }
+
+    /// Returns whether two spans have equal text and style.
+    + fn equals(other: Span) bool $eq {
+        return this.text == other.text && this.style.equals(other.style)
+    }
+}
+
+/// A single horizontal line composed of one or more styled `Span`s with optional alignment
+/// and base style.
++ class Line {
+    /// Ordered spans that make up this line.
+    + spans: Array[Span] (.{})
+    /// Base style patched beneath every span in this line.
+    + style: Style (.{})
+    /// Optional per-line alignment override (used by `Paragraph` when set).
+    + alignment: ?Alignment (null)
+
+    /// Creates a `Line` from an array of `spans`.
+    + static fn new(spans: Array[Span] (.{})) Line {
+        return Line { spans: spans }
+    }
+
+    /// Creates a single-span unstyled `Line` from `text`.
+    + static fn raw(text: String) Line {
+        let spans = Array[Span].new(1)
+        spans.append(Span.raw(text))
+        return Line { spans: spans }
+    }
+
+    /// Creates a single-span styled `Line` from `text` and `style`.
+    + static fn styled(text: String, style: Style) Line {
+        let spans = Array[Span].new(1)
+        spans.append(Span.styled(text, style))
+        return Line { spans: spans }
+    }
+
+    /// Appends a `Span` with `text` and optional `style` and returns `this`.
+    + fn push(text: String, style: Style (.{})) Line {
+        this.spans.append(Span.styled(text, style))
+        return this
+    }
+
+    /// Appends `span` to this line and returns `this`.
+    + fn push_span(span: Span) Line {
+        this.spans.append(span)
+        return this
+    }
+
+    /// Sets the line's base style and returns `this`.
+    + fn with_style(style: Style) Line {
+        this.style = style.clone()
+        return this
+    }
+
+    /// Sets the line's horizontal alignment override and returns `this`.
+    + fn with_alignment(alignment: Alignment) Line {
+        this.alignment = alignment
+        return this
+    }
+
+    /// Returns the total terminal display width in columns of all spans in this line.
+    + fn width() uint {
+        let total: uint = 0
+        each this.spans as sp {
+            total = sat_add(total, sp.width())
+        }
+        return total
+    }
+
+    /// Returns the concatenated plain text of all spans in this line.
+    + fn to_plain_string() String {
+        let total_bytes: uint = 0
+        each this.spans as sp : total_bytes = sat_add(total_bytes, sp.text.bytes)
+        let out = ByteBuffer.new(total_bytes)
+        each this.spans as sp : out.write(sp.text)
+        return out.into_string()
+    }
+}

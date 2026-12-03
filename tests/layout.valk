@@ -77,3 +77,53 @@ test "Layout gaps, margins, and narrow clamping" {
     }).with_gap(5).split(tui.Rect.new(0, 0, 10, 3))
     assert(tiny[0].height == 0 && tiny[1].height == 0)
 }
+
+
+test "Layout.split_into zero-alloc reuse and edge cases (empty, zero-area, fill(0), overflow)" {
+    let layout = tui.Layout.horizontal(Array[tui.Constraint]{
+        tui.Constraint.fixed(10),
+        tui.Constraint.fill(1),
+        tui.Constraint.fill(2)
+    })
+    let out = Array[tui.Rect].new()
+    layout.split_into(tui.Rect.new(0, 0, 40, 10), out)
+    assert(out.length == 3)
+    assert(out[0] == tui.Rect.new(0, 0, 10, 10))
+    assert(out[1] == tui.Rect.new(10, 0, 10, 10))
+    assert(out[2] == tui.Rect.new(20, 0, 20, 10))
+
+    // Reuse out buffer for a different area
+    layout.split_into(tui.Rect.new(0, 0, 25, 5), out)
+    assert(out.length == 3)
+    assert(out[0] == tui.Rect.new(0, 0, 10, 5))
+    assert(out[1] == tui.Rect.new(10, 0, 5, 5))
+    assert(out[2] == tui.Rect.new(15, 0, 10, 5))
+
+    // Empty constraints
+    let empty = tui.Layout.vertical(Array[tui.Constraint]{}).split(tui.Rect.new(0, 0, 40, 10))
+    assert(empty.length == 0)
+
+    // Zero area
+    let zero = layout.split(tui.Rect.new(0, 0, 0, 0))
+    assert(zero.length == 3 && zero[0].is_empty() && zero[1].is_empty() && zero[2].is_empty())
+
+    // fill(0) does not divide by zero
+    let fill0 = tui.Layout.horizontal(Array[tui.Constraint]{
+        tui.Constraint.fill(0),
+        tui.Constraint.fill(0)
+    }).split(tui.Rect.new(0, 0, 20, 4))
+    assert(fill0.length == 2 && fill0[0].width == 0 && fill0[1].width == 0)
+
+    // Huge gap and huge fill weights do not overflow
+    let huge_gap = tui.Layout.horizontal(Array[tui.Constraint]{
+        tui.Constraint.fixed(5),
+        tui.Constraint.fixed(5)
+    }).with_gap(uint.$max).split(tui.Rect.new(0, 0, 20, 4))
+    assert(huge_gap[0].width == 0 && huge_gap[1].width == 0)
+
+    let huge_w = tui.Layout.horizontal(Array[tui.Constraint]{
+        tui.Constraint.fill(uint.$max / 2),
+        tui.Constraint.fill(uint.$max / 2)
+    }).split(tui.Rect.new(0, 0, 20, 4))
+    assert(huge_w[0].width + huge_w[1].width == 20)
+}

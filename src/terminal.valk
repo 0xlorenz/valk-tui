@@ -1,4 +1,5 @@
 use valk.ansi
+use valk.ext
 use valk.io
 use valk.time
 
@@ -12,6 +13,36 @@ value SEQ_DISABLE_MOUSE ("\x1b[?1006l\x1b[?1002l\x1b[?1000l")
 value SEQ_ENABLE_PASTE ("\x1b[?2004h")
 value SEQ_DISABLE_PASTE ("\x1b[?2004l")
 value SEQ_RESET_STYLE ("\x1b[0m")
+value SEQ_SYNC_BEGIN ("\x1b[?2026h")
+value SEQ_SYNC_END ("\x1b[?2026l")
+
+/// Hardware terminal cursor shape (DECSCUSR `CSI Ps SP q`).
++ enum CursorShape {
+    /// Restore terminal default cursor shape (`0`).
+    default_shape
+    /// Blinking block (`1`).
+    blinking_block
+    /// Steady block (`2`).
+    steady_block
+    /// Blinking underline (`3`).
+    blinking_underline
+    /// Steady underline (`4`).
+    steady_underline
+    /// Blinking vertical bar (`5`).
+    blinking_bar
+    /// Steady vertical bar (`6`).
+    steady_bar
+}
+
+fn cursor_shape_seq(shape: CursorShape) String {
+    if shape == .blinking_block : return "\x1b[1 q"
+    if shape == .steady_block : return "\x1b[2 q"
+    if shape == .blinking_underline : return "\x1b[3 q"
+    if shape == .steady_underline : return "\x1b[4 q"
+    if shape == .blinking_bar : return "\x1b[5 q"
+    if shape == .steady_bar : return "\x1b[6 q"
+    return "\x1b[0 q"
+}
 
 // Platform terminal control bindings
 #if OS == "linux"
@@ -40,7 +71,7 @@ struct PollFd {
 }
 
 struct SigAction {
-    handler: ptr
+    handler: ?ptr (null)
     mask: [u64 x 16] ({ 0... })
     flags: i32 (0)
     restorer: ?ptr (null)
@@ -50,6 +81,9 @@ value TCSAFLUSH (2)
 value TIOCGWINSZ (0x5413)
 value SIGWINCH (28)
 value POLLIN (0x0001)
+value POLLERR (0x0008)
+value POLLHUP (0x0010)
+value POLLNVAL (0x0020)
 
 value IGNBRK (0x0001)
 value BRKINT (0x0002)
@@ -111,7 +145,7 @@ struct PollFd {
 }
 
 struct SigAction {
-    handler: ptr
+    handler: ?ptr (null)
     mask: u32 (0)
     flags: i32 (0)
 }
@@ -120,6 +154,9 @@ value TCSAFLUSH (2)
 value TIOCGWINSZ (0x40087468)
 value SIGWINCH (28)
 value POLLIN (0x0001)
+value POLLERR (0x0008)
+value POLLHUP (0x0010)
+value POLLNVAL (0x0020)
 
 value IGNBRK (0x0001)
 value BRKINT (0x0002)
@@ -232,6 +269,7 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
     last_h: uint (24)
     #if OS == "linux" || OS == "macos"
     orig_termios: Termios (.{})
+    orig_winch: SigAction (.{})
     winch_installed: bool (false)
     #elif OS == "win"
     orig_in_mode: u32 (0)
@@ -260,7 +298,7 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         #end
     }
 
-    /// Writes all `bytes` to the terminal output descriptor.
+    /// Writes all `bytes` to the terminal output descriptor, retrying on `EINTR`.
     + fn write(bytes: local &[u8]) !TuiError {
         if bytes.length == 0 : return
         if this.out_fd == 1 {
@@ -272,12 +310,18 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         let total = bytes.length
         while offset < total {
             #if OS == "win"
-            let chunk = total - offset
-            let written = _write(this.out_fd, bytes.data + offset, chunk.to(u32))
+            let rem = total - offset
+            let chunk: u32 = rem > 0x7fffffff ? 0x7fffffff : rem.to(u32)
+            let written = _write(this.out_fd, bytes.data + offset, chunk)
+            if written <= 0 : throw .io_error("Failed to write to terminal descriptor")
             #else
             let written = write(this.out_fd, bytes.data + offset, total - offset)
+            if written < 0 {
+                if ext.get_errno() == ext.EINTR : continue
+                throw .io_error("Failed to write to terminal descriptor")
+            }
+            if written == 0 : throw .io_error("Failed to write to terminal descriptor")
             #end
-            if written <= 0 : throw .io_error("Failed to write to terminal descriptor")
             offset += written.to(uint)
         }
     }
@@ -307,7 +351,8 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         #end
     }
 
-    /// Enables raw mode on the terminal and installs a `SIGWINCH` resize handler on POSIX.
+    /// Enables raw mode on the terminal and installs a `SIGWINCH` resize handler on POSIX,
+    /// saving the previous signal handler so `leave_raw_mode()` restores it cleanly.
     + fn enter_raw_mode() !TuiError {
         if this.raw_enabled : return
         #if OS == "linux" || OS == "macos"
@@ -346,8 +391,11 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         if !this.winch_installed {
             @unsafe
             let action = SigAction { handler: winch_handler.@cast(ptr) }
-            sigaction(SIGWINCH, @ref(action), null)
-            this.winch_installed = true
+            let old = SigAction {}
+            if sigaction(SIGWINCH, @ref(action), @ref(old).@cast(ptr)) == 0 {
+                this.orig_winch = old
+                this.winch_installed = true
+            }
         }
         #elif OS == "win"
         let hin = GetStdHandle(STD_INPUT_HANDLE)
@@ -366,8 +414,13 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         let raw_in = (in_mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT).to(u32))
             | ENABLE_VIRTUAL_TERMINAL_INPUT.to(u32)
         let raw_out = out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING.to(u32)
-        if SetConsoleMode(hin, raw_in) == 0 || SetConsoleMode(hout, raw_out) == 0 {
-            throw .terminal_init("SetConsoleMode failed")
+        if SetConsoleMode(hin, raw_in) == 0 {
+            throw .terminal_init("SetConsoleMode(stdin) failed")
+        }
+        if SetConsoleMode(hout, raw_out) == 0 {
+            // Roll back stdin mode so raw input is not leaked
+            SetConsoleMode(hin, in_mode)
+            throw .terminal_init("SetConsoleMode(stdout) failed")
         }
         this.raw_enabled = true
         #else
@@ -375,11 +428,17 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         #end
     }
 
-    /// Restores the saved terminal mode settings. Safe to call multiple times.
+    /// Restores the saved terminal mode settings and previous `SIGWINCH` handler. Safe to call multiple times.
     + fn leave_raw_mode() !TuiError {
         if !this.raw_enabled : return
         this.raw_enabled = false
         #if OS == "linux" || OS == "macos"
+        if this.winch_installed {
+            @unsafe
+            let old = this.orig_winch
+            sigaction(SIGWINCH, @ref(old), null)
+            this.winch_installed = false
+        }
         let orig = this.orig_termios
         if tcsetattr(this.in_fd, TCSAFLUSH, @ref(orig)) != 0 {
             throw .terminal_init("Failed to restore terminal attributes")
@@ -393,12 +452,15 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
     }
 
     /// Reads the next event, waiting up to `timeout_ms` milliseconds.
+    ///
+    /// Retries cleanly on `EINTR` and throws `TuiError.io_error` on EOF/hangup so event loops
+    /// terminate instead of busy-spinning.
     + fn read_event(timeout_ms: uint) ?Event !TuiError {
         // Check for queued parsed events first
         let cached = this.parser.next()
         if isset(cached) : return cached
 
-        // Check for terminal resize via SIGWINCH or dimension change
+        // Check for terminal resize via SIGWINCH (POSIX) or console size polling (Windows)
         #if OS == "linux" || OS == "macos"
         if winch_flag != 0 {
             winch_flag = 0
@@ -408,6 +470,13 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
                 this.last_h = h
                 return ResizeEvent { width: w, height: h }
             }
+        }
+        #elif OS == "win"
+        let init_w, init_h = this.size()
+        if init_w != this.last_w || init_h != this.last_h {
+            this.last_w = init_w
+            this.last_h = init_h
+            return ResizeEvent { width: init_w, height: init_h }
         }
         #end
 
@@ -424,12 +493,13 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
 
             @unsafe
             #if OS == "linux" || OS == "macos"
+            let poll_ms: i32 = wait_ms > i32.$max.to(uint) ? i32.$max : wait_ms.to(i32)
             let pfd = PollFd {
                 fd: this.in_fd
                 events: POLLIN.to(i16)
                 revents: 0
             }
-            let ready = poll(@ref(pfd), 1, wait_ms.to(i32))
+            let ready = poll(@ref(pfd), 1, poll_ms)
             if winch_flag != 0 {
                 winch_flag = 0
                 let w, h = this.size()
@@ -439,20 +509,46 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
                     return ResizeEvent { width: w, height: h }
                 }
             }
-            if ready > 0 && (pfd.revents & POLLIN.to(i16)) != 0 {
-                let n = read(this.in_fd, read_buf.data, read_buf.length)
-                if n > 0 {
-                    this.parser.feed(read_buf.view(0, n.to(uint)))
-                    let ev = this.parser.next()
-                    if isset(ev) : return ev
-                    continue
+            if ready < 0 {
+                if ext.get_errno() == ext.EINTR : continue
+                throw .io_error("Failed to poll terminal input")
+            }
+            if ready > 0 {
+                if (pfd.revents & POLLIN.to(i16)) != 0 {
+                    let n = read(this.in_fd, read_buf.data, read_buf.length)
+                    if n > 0 {
+                        this.parser.feed(read_buf.view(0, n.to(uint)))
+                        let ev = this.parser.next()
+                        if isset(ev) : return ev
+                        continue
+                    }
+                    if n < 0 {
+                        if ext.get_errno() == ext.EINTR : continue
+                        throw .io_error("Failed to read terminal input")
+                    }
+                    // n == 0: EOF on stdin
+                    let esc = this.parser.flush_escape()
+                    if isset(esc) : return esc
+                    throw .io_error("Terminal input closed (EOF)")
                 }
-                if n < 0 : throw .io_error("Failed to read terminal input")
-                return null
+                if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL).to(i16)) != 0 {
+                    let esc = this.parser.flush_escape()
+                    if isset(esc) : return esc
+                    throw .io_error("Terminal input closed (hangup/error)")
+                }
             }
             #elif OS == "win"
+            // Cap each WaitForSingleObject slice to 50ms so console resizes are detected promptly
+            let step_ms = wait_ms > 50 ? 50 : wait_ms
+            let win_ms: u32 = step_ms > 0xfffffffe ? 0xfffffffe : step_ms.to(u32)
             let hin = GetStdHandle(STD_INPUT_HANDLE)
-            let res = WaitForSingleObject(hin, wait_ms.to(u32))
+            let res = WaitForSingleObject(hin, win_ms)
+            let cur_w, cur_h = this.size()
+            if cur_w != this.last_w || cur_h != this.last_h {
+                this.last_w = cur_w
+                this.last_h = cur_h
+                return ResizeEvent { width: cur_w, height: cur_h }
+            }
             if res == 0 {
                 let n = _read(this.in_fd, read_buf.data, read_buf.length.to(u32))
                 if n > 0 {
@@ -461,7 +557,10 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
                     if isset(ev) : return ev
                     continue
                 }
-                return null
+                if n < 0 : throw .io_error("Failed to read terminal input")
+                let esc = this.parser.flush_escape()
+                if isset(esc) : return esc
+                throw .io_error("Terminal input closed (EOF)")
             }
             #end
 
@@ -510,13 +609,15 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         return (this.width, this.height)
     }
 
-    /// Pops the next queued event, or returns `null` if the queue is empty.
+    /// Pops the next queued event, or flushes any pending standalone ESC, or returns `null`.
     + fn read_event(_timeout_ms: uint) ?Event !TuiError {
         if this.event_index < this.events.length {
             let ev = this.events[this.event_index]
             this.event_index++
             return ev
         }
+        let esc = this.parser.flush_escape()
+        if isset(esc) : return esc
         return null
     }
 
@@ -535,10 +636,22 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         this.events.append(ev)
     }
 
-    /// Feeds raw ANSI input bytes through `EventParser` and queues all decoded events.
+    /// Feeds raw ANSI input bytes through the persistent `EventParser` and queues all complete
+    /// decoded events. Supports chunked escape sequences and UTF-8 across multiple calls.
+    + fn push_bytes(bytes: local &[u8]) {
+        this.parser.parse_into(bytes, this.events)
+    }
+
+    /// Feeds a string of raw ANSI input bytes through the persistent `EventParser` and queues
+    /// all complete decoded events. Supports chunked input across multiple calls.
     + fn push_input(raw: String) {
-        let parsed = EventParser.parse_string(raw)
-        each parsed as ev : this.events.append(ev)
+        this.parser.parse_into(raw, this.events)
+    }
+
+    /// Flushes a standalone pending Escape byte (`0x1b`) into the event queue if present.
+    + fn flush_escape() {
+        let esc = this.parser.flush_escape()
+        if isset(esc) : this.events.append(esc)
     }
 
     /// Changes the simulated terminal size and queues a `ResizeEvent`.
@@ -572,6 +685,11 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
     + x: uint
     /// 0-based row.
     + y: uint
+
+    /// Returns whether two cursor positions are equal.
+    + fn equals(other: CursorPos) bool $eq {
+        return this.x == other.x && this.y == other.y
+    }
 }
 
 /// Drawing surface passed to the callback of `Terminal.draw()`.
@@ -599,16 +717,32 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
     }
 }
 
-/// Double-buffered terminal controller that manages raw mode, screen modes, and diffed rendering.
+/// Double-buffered terminal controller that manages raw mode, screen modes, synchronized output,
+/// color profiles, and diffed rendering.
 ///
 /// Always pair terminal setup with `defer term.close()` so the user's shell is restored cleanly.
 + class Terminal {
     /// Underlying terminal backend.
     + backend: Backend
+    /// Active color profile used to downgrade RGB/256 colors during diff rendering.
+    + color_profile: ColorProfile (.truecolor)
+    /// Whether to wrap each non-empty `draw()` flush in DEC Mode 2026 synchronized output
+    /// (`ESC[?2026h` ... `ESC[?2026l`) to prevent screen tearing/flicker.
+    + synchronized_output: bool (false)
     current: Buffer
     previous: Buffer
     out_buf: ByteBuffer
     needs_full_redraw: bool (true)
+    last_cursor: ?CursorPos (null)
+    cursor_shown_by_frame: bool (false)
+    cursor_shape_modified: bool (false)
+    suspended: bool (false)
+    saved_raw_mode: bool (false)
+    saved_alt_screen: bool (false)
+    saved_cursor_hidden: bool (false)
+    saved_mouse_enabled: bool (false)
+    saved_paste_enabled: bool (false)
+    saved_sync_output: bool (false)
     /// Whether raw mode is currently enabled.
     ~ raw_mode: bool (false)
     /// Whether the alternate screen buffer is currently active.
@@ -633,9 +767,12 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         }
     }
 
-    /// Creates a `Terminal` backed by a real `AnsiBackend` on stdio.
+    /// Creates a `Terminal` backed by a real `AnsiBackend` on stdio with automatic
+    /// `ColorProfile` detection.
     + static fn stdio() Terminal {
-        return Terminal.new(AnsiBackend.new())
+        let term = Terminal.new(AnsiBackend.new())
+        term.color_profile = detect_color_profile()
+        return term
     }
 
     /// Returns the last rendered `Buffer` (useful for inspecting output in tests).
@@ -648,9 +785,49 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         return this.backend.size()
     }
 
+    /// Enables DEC Mode 2026 synchronized output framing during `draw()`.
+    + fn enable_synchronized_output() {
+        this.synchronized_output = true
+    }
+
+    /// Disables DEC Mode 2026 synchronized output framing during `draw()`.
+    + fn disable_synchronized_output() {
+        this.synchronized_output = false
+    }
+
+    /// Sets the terminal window title via OSC 2 (`ESC]2;<title>BEL`).
+    ///
+    /// Strips all C0/DEL/C1 control characters (including ESC and BEL) from `title`.
+    + fn set_title(title: String) !TuiError {
+        let out = ByteBuffer.new(title.bytes + 8)
+        out.write("\x1b]2;")
+        let pos: uint = 0
+        let len = title.bytes
+        let tmp = [u8]{ 0 x 4 }
+        while pos < len {
+            let cp, n = utf8_decode_bytes(title, pos)
+            if n == 0 : break
+            pos += n
+            if is_unsafe_control(cp) : continue
+            let enc = utf8_encode_in(cp, tmp)
+            if enc > 0 : out.write(tmp.view(0, enc))
+        }
+        out.write_byte(0x07)
+        this.backend.write(out.view(0, out.length)) !>
+    }
+
+    /// Sets the hardware terminal cursor shape via DECSCUSR (`CSI Ps SP q`).
+    ///
+    /// Automatically reset to `.default_shape` on `close()`.
+    + fn set_cursor_shape(shape: CursorShape) !TuiError {
+        this.backend.write(cursor_shape_seq(shape)) !>
+        this.cursor_shape_modified = shape != .default_shape
+    }
+
     /// Enables raw mode on the backend.
     + fn enter_raw_mode() !TuiError {
         if this.raw_mode : return
+        this.closed = false
         this.backend.enter_raw_mode() !>
         this.raw_mode = true
     }
@@ -665,23 +842,28 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
     /// Switches to the alternate screen buffer (`ESC[?1049h`).
     + fn enter_alt_screen() !TuiError {
         if this.alt_screen : return
+        this.closed = false
         this.backend.write(SEQ_ENTER_ALT_SCREEN) !>
         this.alt_screen = true
         this.needs_full_redraw = true
+        this.last_cursor = null
     }
 
     /// Returns to the primary screen buffer (`ESC[?1049l`).
     + fn leave_alt_screen() !TuiError {
         if !this.alt_screen : return
         this.alt_screen = false
+        this.last_cursor = null
         this.backend.write(SEQ_LEAVE_ALT_SCREEN) !>
     }
 
     /// Hides the hardware cursor (`ESC[?25l`).
     + fn hide_cursor() !TuiError {
         if this.cursor_hidden : return
+        this.closed = false
         this.backend.write(SEQ_HIDE_CURSOR) !>
         this.cursor_hidden = true
+        this.last_cursor = null
     }
 
     /// Shows the hardware cursor (`ESC[?25h`).
@@ -694,6 +876,7 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
     /// Enables SGR 1006 mouse press/release/drag/scroll reporting.
     + fn enable_mouse() !TuiError {
         if this.mouse_enabled : return
+        this.closed = false
         this.backend.write(SEQ_ENABLE_MOUSE) !>
         this.mouse_enabled = true
     }
@@ -708,6 +891,7 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
     /// Enables bracketed paste mode (`ESC[?2004h`).
     + fn enable_bracketed_paste() !TuiError {
         if this.paste_enabled : return
+        this.closed = false
         this.backend.write(SEQ_ENABLE_PASTE) !>
         this.paste_enabled = true
     }
@@ -719,9 +903,12 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         this.backend.write(SEQ_DISABLE_PASTE) !>
     }
 
-    /// Convenience setup: enters raw mode, alternate screen, hides cursor, and enables
-    /// bracketed paste. Pair with `defer term.close()`.
+    /// Convenience setup: enters raw mode, alternate screen, hides cursor, enables bracketed paste,
+    /// and enables DEC 2026 synchronized output. Pair with `defer term.close()`.
     + fn setup(mouse: bool (false)) !TuiError {
+        this.closed = false
+        this.suspended = false
+        this.synchronized_output = true
         this.enter_raw_mode() !>
         this.enter_alt_screen() ! {
             this.close()
@@ -743,11 +930,43 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         }
     }
 
-    /// Restores every terminal mode enabled on this instance (mouse, paste, cursor,
+    /// Temporarily restores the terminal to cooked/primary mode (e.g. before shelling out to
+    /// an external editor or handling Ctrl+Z). Call `resume()` to restore all TUI modes and
+    /// trigger a full redraw.
+    + fn suspend() !TuiError {
+        if this.suspended : return
+        this.saved_raw_mode = this.raw_mode
+        this.saved_alt_screen = this.alt_screen
+        this.saved_cursor_hidden = this.cursor_hidden
+        this.saved_mouse_enabled = this.mouse_enabled
+        this.saved_paste_enabled = this.paste_enabled
+        this.saved_sync_output = this.synchronized_output
+        this.suspended = true
+        this.close()
+    }
+
+    /// Re-enters all terminal modes that were active prior to `suspend()` and forces a full redraw.
+    + fn resume() !TuiError {
+        if !this.suspended : return
+        this.suspended = false
+        this.closed = false
+        this.synchronized_output = this.saved_sync_output
+        if this.saved_raw_mode : this.enter_raw_mode() !>
+        if this.saved_alt_screen : this.enter_alt_screen() !>
+        if this.saved_cursor_hidden : this.hide_cursor() !>
+        if this.saved_paste_enabled : this.enable_bracketed_paste() !>
+        if this.saved_mouse_enabled : this.enable_mouse() !>
+        this.needs_full_redraw = true
+        this.last_cursor = null
+    }
+
+    /// Restores every terminal mode enabled on this instance (mouse, paste, cursor shape, cursor,
     /// alternate screen, style reset, and raw mode). Safe to call multiple times or in `defer`.
     + fn close() {
         if this.closed : return
         this.closed = true
+        this.last_cursor = null
+        this.cursor_shown_by_frame = false
         if this.mouse_enabled {
             this.mouse_enabled = false
             this.backend.write(SEQ_DISABLE_MOUSE) _
@@ -755,6 +974,10 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         if this.paste_enabled {
             this.paste_enabled = false
             this.backend.write(SEQ_DISABLE_PASTE) _
+        }
+        if this.cursor_shape_modified {
+            this.cursor_shape_modified = false
+            this.backend.write(cursor_shape_seq(.default_shape)) _
         }
         this.backend.write(SEQ_RESET_STYLE) _
         if this.cursor_hidden {
@@ -774,6 +997,7 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
     /// Marks the terminal dirty so the next `draw()` clears the screen and performs a full redraw.
     + fn clear() {
         this.needs_full_redraw = true
+        this.last_cursor = null
     }
 
     /// Waits up to `timeout_ms` milliseconds for the next event from the backend.
@@ -792,12 +1016,15 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
 
     /// Renders one frame through `render_fn`, diffs against the previous frame, and flushes
     /// only the changed cells and minimal ANSI style transitions in a single write.
+    ///
+    /// Uses O(1) double-buffer swapping with zero per-frame buffer copies.
     + fn draw(render_fn: fn(Frame)()) !TuiError {
         let w, h = this.backend.size()
         let resized = w != this.current.width || h != this.current.height
         if resized {
             this.current.resize(w, h)
             this.needs_full_redraw = true
+            this.last_cursor = null
         } else {
             this.current.clear()
         }
@@ -809,29 +1036,48 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         render_fn(frame)
 
         this.out_buf.clear()
-        this.current.diff_to_ansi(this.previous, this.out_buf, this.needs_full_redraw)
+        let use_sync = this.synchronized_output
+        if use_sync : this.out_buf.write(SEQ_SYNC_BEGIN)
+        let body_start = this.out_buf.length
+
+        this.current.diff_to_ansi_for(this.previous, this.out_buf, this.color_profile, this.needs_full_redraw)
+        let drew_cells = this.out_buf.length > body_start
 
         let cursor = frame.cursor
         if isset(cursor) {
-            this.out_buf.write("\x1b[")
-            this.out_buf.write_uint_ascii(cursor.y + 1)
-            this.out_buf.write_byte(';')
-            this.out_buf.write_uint_ascii(cursor.x + 1)
-            this.out_buf.write("H")
-            if this.cursor_hidden {
-                this.out_buf.write(SEQ_SHOW_CURSOR)
-                this.cursor_hidden = false
+            let prev_cur = this.last_cursor
+            let same_cursor = !drew_cells && !this.cursor_hidden && isset(prev_cur) && prev_cur.equals(cursor)
+            if !same_cursor {
+                this.out_buf.write("\x1b[")
+                this.out_buf.write_uint_ascii(sat_add(cursor.y, 1))
+                this.out_buf.write_byte(';')
+                this.out_buf.write_uint_ascii(sat_add(cursor.x, 1))
+                this.out_buf.write("H")
+                if this.cursor_hidden {
+                    this.out_buf.write(SEQ_SHOW_CURSOR)
+                    this.cursor_hidden = false
+                }
             }
-        } else if !this.cursor_hidden && this.alt_screen {
-            this.out_buf.write(SEQ_HIDE_CURSOR)
-            this.cursor_hidden = true
+            this.last_cursor = cursor
+            this.cursor_shown_by_frame = true
+        } else {
+            this.last_cursor = null
+            if !this.cursor_hidden && (this.alt_screen || this.cursor_shown_by_frame) {
+                this.out_buf.write(SEQ_HIDE_CURSOR)
+                this.cursor_hidden = true
+                this.cursor_shown_by_frame = false
+            }
         }
 
-        if this.out_buf.length > 0 {
+        if this.out_buf.length > body_start {
+            if use_sync : this.out_buf.write(SEQ_SYNC_END)
             this.backend.write(this.out_buf.view(0, this.out_buf.length)) !>
         }
 
-        this.previous.copy_from(this.current)
+        // O(1) double-buffer swap (no cell copying)
+        let tmp = this.previous
+        this.previous = this.current
+        this.current = tmp
         this.needs_full_redraw = false
     }
 }

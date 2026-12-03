@@ -1,0 +1,450 @@
+
+/// Erases every cell inside `area` (resetting to blank spaces with optional `style`).
+///
+/// Essential before rendering floating modals, popups, or overlays on top of existing widgets.
++ class Clear is Widget {
+    /// Fill style applied to cleared cells (defaults to `Style.default()`).
+    + style: Style (.{})
+
+    /// Creates a default `Clear` widget.
+    + static fn new(style: Style (.{})) Clear {
+        return Clear { style: style }
+    }
+
+    /// Clears `area` in `buf`.
+    + fn render(area: Rect, buf: Buffer) {
+        buf.fill(area, " ", this.style)
+    }
+}
+
+/// Vertical or horizontal scrollbar track + proportional thumb for scrollable widgets
+/// (`Paragraph`, `List`, `Table`).
++ class Scrollbar is Widget {
+    /// Total number of logical items/lines in the scrollable content.
+    + content_length: uint (0)
+    /// Current scroll offset (0-based index of the first visible item/line).
+    + position: uint (0)
+    /// Visible viewport size in items/lines (`0` defaults to the rendered track length).
+    + viewport_length: uint (0)
+    /// Orientation (`Direction.vertical` or `Direction.horizontal`).
+    + orientation: Direction (.vertical)
+    /// Track background glyph (defaults to `"│"` for vertical or `"─"` for horizontal when empty).
+    + track_symbol: String ("")
+    /// Thumb foreground glyph (defaults to `"█"`).
+    + thumb_symbol: String ("█")
+    /// Optional start arrow glyph (e.g. `"▲"` or `"◀"`).
+    + begin_symbol: String ("")
+    /// Optional end arrow glyph (e.g. `"▼"` or `"▶"`).
+    + end_symbol: String ("")
+    /// Style for the track and optional arrow caps.
+    + track_style: Style (Style.default().with_dim())
+    /// Style for the thumb indicator.
+    + thumb_style: Style (.{})
+
+    /// Creates a vertical `Scrollbar` for `content_length` items scrolled to `position`.
+    + static fn vertical(content_length: uint, position: uint (0)) Scrollbar {
+        return Scrollbar {
+            content_length: content_length
+            position: position
+            orientation: .vertical
+        }
+    }
+
+    /// Creates a horizontal `Scrollbar` for `content_length` columns scrolled to `position`.
+    + static fn horizontal(content_length: uint, position: uint (0)) Scrollbar {
+        return Scrollbar {
+            content_length: content_length
+            position: position
+            orientation: .horizontal
+        }
+    }
+
+    /// Renders the scrollbar track and proportional thumb into `buf`.
+    + fn render(area: Rect, buf: Buffer) {
+        let clip = buf.area.intersection(area)
+        if clip.is_empty() : return
+
+        let is_vert = this.orientation == .vertical
+        let total_len = is_vert ? area.height : area.width
+        if total_len == 0 : return
+
+        let has_begin = this.begin_symbol.bytes > 0 && total_len >= 3
+        let has_end = this.end_symbol.bytes > 0 && total_len >= 3
+        let track_start: uint = has_begin ? 1 : 0
+        let track_end = has_end ? total_len - 1 : total_len
+        if track_end <= track_start : return
+        let track_len = track_end - track_start
+
+        let track_sym = this.track_symbol.bytes > 0
+            ? this.track_symbol
+            : (is_vert ? "│" : "─")
+        let thumb_sym = this.thumb_symbol.bytes > 0 ? this.thumb_symbol : "█"
+
+        // Compute proportional thumb size and start offset
+        let content = this.content_length
+        let viewport = this.viewport_length > 0 ? this.viewport_length : track_len
+        let thumb_len: uint = track_len
+        let thumb_pos: uint = 0
+
+        if content > viewport && content > 0 {
+            let scaled = (track_len.to(f64) * viewport.to(f64) / content.to(f64)).to(uint)
+            thumb_len = scaled < 1 ? 1 : (scaled > track_len ? track_len : scaled)
+            let max_scroll = content - viewport
+            let clamped_pos = this.position > max_scroll ? max_scroll : this.position
+            let max_thumb_pos = track_len - thumb_len
+            if max_scroll > 0 && max_thumb_pos > 0 {
+                thumb_pos = (clamped_pos.to(f64) * max_thumb_pos.to(f64) / max_scroll.to(f64) + 0.5).to(uint)
+                if thumb_pos > max_thumb_pos : thumb_pos = max_thumb_pos
+            }
+        }
+
+        if has_begin {
+            buf.set_cell(area.x, area.y, this.begin_symbol, this.track_style)
+        }
+        if has_end {
+            if is_vert {
+                buf.set_cell(area.x, area.y + total_len - 1, this.end_symbol, this.track_style)
+            } else {
+                buf.set_cell(area.x + total_len - 1, area.y, this.end_symbol, this.track_style)
+            }
+        }
+
+        let i: uint = 0
+        while i < track_len {
+            let in_thumb = i >= thumb_pos && i < thumb_pos + thumb_len
+            let sym = in_thumb ? thumb_sym : track_sym
+            let st = in_thumb ? this.thumb_style : this.track_style
+            let offset = track_start + i
+            if is_vert {
+                buf.set_cell(area.x, area.y + offset, sym, st)
+            } else {
+                buf.set_cell(area.x + offset, area.y, sym, st)
+            }
+            i++
+        }
+    }
+}
+
+/// Animated activity spinner widget designed to advance on `TickEvent`.
++ class Spinner is Widget {
+    /// Animation frames cycled on each `tick()` call.
+    + frames: Array[String] (Array[String]{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" })
+    /// Current animation frame index.
+    + frame_index: uint (0)
+    /// Optional status label displayed after the spinner glyph.
+    + label: String ("")
+    /// Style applied to the spinner glyph.
+    + style: Style (Style.default().with_fg(Color.cyan()))
+    /// Style applied to `label`.
+    + label_style: Style (.{})
+
+    /// Creates a Braille-dots spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) with an optional `label`.
+    + static fn dots(label: String ("")) Spinner {
+        return Spinner { label: label }
+    }
+
+    /// Creates an ASCII line spinner (`-`, `\`, `|`, `/`) with an optional `label`.
+    + static fn line(label: String ("")) Spinner {
+        return Spinner {
+            frames: Array[String]{ "-", "\\", "|", "/" }
+            label: label
+        }
+    }
+
+    /// Creates a smooth arc spinner (`◜◠◝◞◡◟`) with an optional `label`.
+    + static fn arc(label: String ("")) Spinner {
+        return Spinner {
+            frames: Array[String]{ "◜", "◠", "◝", "◞", "◡", "◟" }
+            label: label
+        }
+    }
+
+    /// Creates a custom spinner with explicit `frames` and optional `label`.
+    + static fn new(frames: Array[String], label: String ("")) Spinner {
+        return Spinner { frames: frames, label: label }
+    }
+
+    /// Advances the animation by one frame.
+    + fn tick() {
+        if this.frames.length == 0 : return
+        this.frame_index = (this.frame_index + 1) % this.frames.length
+    }
+
+    /// Returns the currently active frame symbol.
+    + fn current_frame() String {
+        if this.frames.length == 0 : return ""
+        return this.frames[this.frame_index % this.frames.length]
+    }
+
+    /// Renders the spinner glyph and optional label into `buf`.
+    + fn render(area: Rect, buf: Buffer) {
+        let clip = buf.area.intersection(area)
+        if clip.is_empty() : return
+        let sym = this.current_frame()
+        let x = area.x
+        let y = area.y
+        let x_end = area.right()
+        if sym.bytes > 0 {
+            let wrote = buf.set_string_clipped(x, y, x_end - x, sym, this.style)
+            x += wrote
+        }
+        if this.label.bytes > 0 && x < x_end {
+            if sym.bytes > 0 && x < x_end {
+                buf.set_cell(x, y, " ", this.label_style)
+                x++
+            }
+            if x < x_end {
+                buf.set_string_clipped(x, y, x_end - x, this.label, this.label_style)
+            }
+        }
+    }
+}
+
+/// Horizontal or vertical divider rule with an optional aligned label.
++ class Divider is Widget {
+    /// Orientation (`Direction.horizontal` or `Direction.vertical`).
+    + direction: Direction (.horizontal)
+    /// Repeating rule character (defaults to `"─"` for horizontal, `"│"` for vertical when empty).
+    + symbol: String ("")
+    /// Optional label drawn over a horizontal divider.
+    + label: String ("")
+    /// Horizontal alignment of `label`.
+    + label_alignment: Alignment (.center)
+    /// Style applied to the divider line.
+    + style: Style (Style.default().with_dim())
+    /// Style applied to `label` (patched on top of `style`).
+    + label_style: Style (.{})
+
+    /// Creates a horizontal `Divider` with an optional `label`.
+    + static fn horizontal(label: String ("")) Divider {
+        return Divider { direction: .horizontal, label: label }
+    }
+
+    /// Creates a vertical `Divider`.
+    + static fn vertical() Divider {
+        return Divider { direction: .vertical }
+    }
+
+    /// Renders the divider rule into `buf`.
+    + fn render(area: Rect, buf: Buffer) {
+        let clip = buf.area.intersection(area)
+        if clip.is_empty() : return
+
+        if this.direction == .vertical {
+            let sym = this.symbol.bytes > 0 ? this.symbol : "│"
+            let y = clip.y
+            let y_end = clip.bottom()
+            while y < y_end {
+                buf.set_cell(area.x, y, sym, this.style)
+                y++
+            }
+            return
+        }
+
+        let sym = this.symbol.bytes > 0 ? this.symbol : "─"
+        let y = area.y
+        if y < clip.y || y >= clip.bottom() : return
+        let x = clip.x
+        let x_end = clip.right()
+        while x < x_end {
+            buf.set_cell(x, y, sym, this.style)
+            x++
+        }
+
+        if this.label.bytes > 0 {
+            let lw = string_width(this.label)
+            let lx = aligned_x(area.x, area.width, lw, this.label_alignment)
+            let lstyle = this.style.patch(this.label_style)
+            buf.set_string_clipped(lx, y, area.width, this.label, lstyle)
+        }
+    }
+}
+
+/// Compact inline bar sparkline using Unicode 1/8th vertical blocks (`▁▂▃▄▅▆▇█`).
++ class Sparkline is Widget {
+    /// Non-negative data samples rendered left-to-right (one column per sample).
+    + data: Array[uint] (.{})
+    /// Explicit maximum scale (`0` auto-scales to the largest value in `data`).
+    + max_value: uint (0)
+    /// Style for the sparkline bars.
+    + style: Style (Style.default().with_fg(Color.cyan()))
+    /// Optional surrounding `Block`.
+    + block: ?Block (null)
+
+    /// Creates a `Sparkline` from `data`.
+    + static fn new(data: Array[uint]) Sparkline {
+        return Sparkline { data: data }
+    }
+
+    /// Renders the sparkline into `buf` (supports both single-row and multi-row heights).
+    + fn render(area: Rect, buf: Buffer) {
+        let inner = area
+        let blk = this.block
+        if isset(blk) {
+            blk.render(area, buf)
+            inner = blk.inner(area)
+        }
+        if inner.is_empty() : return
+
+        let max_v = this.max_value
+        if max_v == 0 {
+            each this.data as v {
+                if v > max_v : max_v = v
+            }
+        }
+        if max_v == 0 : return
+
+        let cols = this.data.length < inner.width ? this.data.length : inner.width
+        let max_levels = sat_mul(inner.height, 8)
+        let col: uint = 0
+        while col < cols {
+            let val = this.data[col]
+            let clamped = val > max_v ? max_v : val
+            let levels = (clamped.to(f64) * max_levels.to(f64) / max_v.to(f64) + 0.5).to(uint)
+            if levels > max_levels : levels = max_levels
+
+            let row: uint = 0
+            while row < inner.height {
+                // Bottom-up row index: row 0 is the bottom row
+                let y = inner.y + inner.height - 1 - row
+                let row_base = row * 8
+                if levels > row_base {
+                    let rem = levels - row_base
+                    let sym = rem >= 8 ? "█" : vertical_block(rem)
+                    buf.set_cell(inner.x + col, y, sym, this.style)
+                }
+                row++
+            }
+            col++
+        }
+    }
+}
+
+fn vertical_block(eighths: uint) String {
+    if eighths == 1 : return "▁"
+    if eighths == 2 : return "▂"
+    if eighths == 3 : return "▃"
+    if eighths == 4 : return "▄"
+    if eighths == 5 : return "▅"
+    if eighths == 6 : return "▆"
+    if eighths == 7 : return "▇"
+    return "█"
+}
+
+/// A single labeled bar entry in a `BarChart`.
++ struct Bar {
+    /// Category label displayed beneath the bar.
+    + label: String ("")
+    /// Numeric value determining bar height.
+    + value: uint (0)
+    /// Optional per-bar style override (defaults to `BarChart.bar_style` when `null`).
+    + style: ?Style (null)
+
+    /// Creates a `Bar` with `label`, `value`, and optional `style`.
+    + static fn new(label: String, value: uint, style: ?Style (null)) Bar {
+        return Bar { label: label, value: value, style: style }
+    }
+}
+
+/// Vertical bar chart widget for terminal dashboards with auto-scaling, optional value labels,
+/// and per-bar styling.
++ class BarChart is Widget {
+    /// Bars to render left-to-right.
+    + bars: Array[Bar] (.{})
+    /// Width of each bar in columns (minimum `1`).
+    + bar_width: uint (3)
+    /// Horizontal gap in columns between adjacent bars.
+    + bar_gap: uint (1)
+    /// Explicit maximum scale (`0` auto-scales to the highest bar value).
+    + max_value: uint (0)
+    /// Whether to display the numeric value above/inside each bar.
+    + show_values: bool (true)
+    /// Base style for the chart area.
+    + style: Style (.{})
+    /// Default style for filled bar columns.
+    + bar_style: Style (Style.default().with_fg(Color.green()))
+    /// Style for numeric value labels.
+    + value_style: Style (Style.default().with_bold())
+    /// Style for bottom category labels.
+    + label_style: Style (.{})
+    /// Optional surrounding `Block`.
+    + block: ?Block (null)
+
+    /// Creates a `BarChart` from `bars`.
+    + static fn new(bars: Array[Bar]) BarChart {
+        return BarChart { bars: bars }
+    }
+
+    /// Renders the bar chart into `buf`.
+    + fn render(area: Rect, buf: Buffer) {
+        let inner = area
+        let blk = this.block
+        if isset(blk) {
+            blk.render(area, buf)
+            inner = blk.inner(area)
+        }
+        if inner.is_empty() : return
+
+        if !this.style.is_default() {
+            buf.fill(inner, " ", this.style)
+        }
+        if this.bars.length == 0 : return
+
+        let bw = this.bar_width == 0 ? 1 : this.bar_width
+        let max_v = this.max_value
+        if max_v == 0 {
+            each this.bars as bar {
+                if bar.value > max_v : max_v = bar.value
+            }
+        }
+
+        let has_labels = inner.height >= 2
+        let label_y = inner.bottom() - 1
+        let chart_h = has_labels ? inner.height - 1 : inner.height
+        let x = inner.x
+        let x_end = inner.right()
+
+        each this.bars as bar {
+            if x >= x_end : break
+            let avail_w = x_end - x
+            let draw_w = bw < avail_w ? bw : avail_w
+            let bstyle = this.style.patch(bar.style ?? this.bar_style)
+
+            if max_v > 0 && chart_h > 0 && bar.value > 0 {
+                let clamped = bar.value > max_v ? max_v : bar.value
+                let max_levels = sat_mul(chart_h, 8)
+                let levels = (clamped.to(f64) * max_levels.to(f64) / max_v.to(f64) + 0.5).to(uint)
+                if levels > max_levels : levels = max_levels
+
+                let row: uint = 0
+                while row < chart_h {
+                    let y = inner.y + chart_h - 1 - row
+                    let row_base = row * 8
+                    if levels > row_base {
+                        let rem = levels - row_base
+                        let sym = rem >= 8 ? "█" : vertical_block(rem)
+                        let c: uint = 0
+                        while c < draw_w {
+                            buf.set_cell(x + c, y, sym, bstyle)
+                            c++
+                        }
+                    }
+                    row++
+                }
+            }
+
+            if this.show_values && chart_h > 0 {
+                let vtext = bar.value.to(String)
+                let vx = aligned_x(x, draw_w, string_width(vtext), .center)
+                buf.set_string_clipped(vx, inner.y, draw_w, vtext, this.style.patch(this.value_style))
+            }
+
+            if has_labels && bar.label.bytes > 0 {
+                let lx = aligned_x(x, draw_w, string_width(bar.label), .center)
+                buf.set_string_clipped(lx, label_y, draw_w, bar.label, this.style.patch(this.label_style))
+            }
+
+            x = sat_add(x, sat_add(bw, this.bar_gap))
+        }
+    }
+}

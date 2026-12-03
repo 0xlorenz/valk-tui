@@ -311,3 +311,291 @@ test "TuiError tagged union variants and string conversion" {
     assert(match e1 : bool { .not_a_tty(m) => m == "not a tty" default => false })
     assert(match e3 : bool { .io_error(m) => m == "write failed" default => false })
 }
+
+
+test "Block selective border sides, bottom title, rich title_line, and clipped rendering" {
+    let buf = tui.Buffer.new(12, 3)
+    let blk = tui.Block {
+        title_line: tui.Line.new().push("Top", tui.Style.default().with_bold())
+        bottom_title: "Bot"
+        bottom_title_alignment: .right
+        borders: .plain
+        border_sides: tui.BorderSides.top_bottom()
+    }
+    let area = tui.Rect.new(0, 0, 12, 3)
+    // Only top and bottom borders -> inner has full width 12 and height 1
+    assert(blk.inner(area) == tui.Rect.new(0, 1, 12, 1))
+    blk.render(area, buf)
+    assert(buf.row_text(0) == "Top─────────")
+    assert(buf.row_text(1) == "            ")
+    assert(buf.row_text(2) == "─────────Bot")
+
+    // Huge off-screen area clips cleanly without huge iterations
+    let small_buf = tui.Buffer.new(5, 2)
+    let huge_blk = tui.Block { borders: .plain }
+    huge_blk.render(tui.Rect.new(0, 0, 1000000, 1000000), small_buf)
+    assert(small_buf.row_text(0) == "┌────")
+    assert(small_buf.row_text(1) == "│    ")
+}
+
+test "Paragraph preserves indentation, expands tabs, supports scroll_x and rich lines" {
+    let p = tui.Paragraph {
+        text: "  foo  bar baz\n\tindented"
+        wrap: true
+        tab_width: 4
+    }
+    let wrapped = p.wrapped_lines(10)
+    assert(wrapped.length == 4)
+    assert(wrapped[0] == "  foo  bar")
+    assert(wrapped[1] == "baz")
+    assert(wrapped[2] == "    indent")
+    assert(wrapped[3] == "ed")
+
+    // Horizontal scroll_x
+    let p2 = tui.Paragraph { text: "abcdefghij", wrap: false, scroll_x: 3 }
+    let b2 = tui.Buffer.new(5, 1)
+    p2.render(tui.Rect.new(0, 0, 5, 1), b2)
+    assert(b2.row_text(0) == "defgh")
+
+    // Styled rich lines with wrapping and per-line alignment
+    let rich_line1 = tui.Line.new()
+        .push("INFO ", tui.Style.default().with_fg(tui.Color.green()))
+        .push("hello world", tui.Style.default().with_fg(tui.Color.white()))
+    let rich = tui.Paragraph.from_lines(Array[tui.Line]{
+        rich_line1,
+        tui.Line.raw("end").with_alignment(.right)
+    })
+    let b3 = tui.Buffer.new(10, 3)
+    rich.render(tui.Rect.new(0, 0, 10, 3), b3)
+    assert(b3.row_text(0) == "INFO hello")
+    assert(b3.row_text(1) == "world     ")
+    assert(b3.row_text(2) == "       end")
+    let c_info = b3.get(0, 0) ?! { assert(false) return }
+    assert(c_info.style.fg == tui.Color.green())
+}
+
+test "Gauge NaN/Inf clamping, Table alignments & select_first/last, List rich items, Tabs overflow" {
+    // Gauge NaN and out-of-range ratios clamp safely
+    let zero = 0.0
+    let nan = zero / zero
+    let pos_inf = 1.0 / zero
+    let neg_inf = -1.0 / zero
+    let g_buf = tui.Buffer.new(8, 1)
+
+    let g_nan = tui.Gauge { ratio: nan, show_percent: true }
+    g_nan.render(tui.Rect.new(0, 0, 8, 1), g_buf)
+    assert(g_buf.row_text(0).contains("0%"))
+
+    let g_inf = tui.Gauge { ratio: pos_inf, show_percent: true }
+    g_inf.render(tui.Rect.new(0, 0, 8, 1), g_buf)
+    assert(g_buf.row_text(0).contains("100%"))
+
+    let g_ninf = tui.Gauge { ratio: neg_inf, show_percent: false }
+    g_ninf.render(tui.Rect.new(0, 0, 8, 1), g_buf)
+    assert(g_buf.row_text(0) == "        ")
+
+    // Table column alignments + select_first/select_last + empty safety
+    let empty_tbl = tui.Table {}
+    empty_tbl.select_first()
+    empty_tbl.select_last()
+    empty_tbl.render(tui.Rect.new(0, 0, 10, 3), tui.Buffer.new(10, 3))
+    assert(!isset(empty_tbl.selected))
+
+    let tbl = tui.Table {
+        headers: Array[String]{ "Item", "Qty" }
+        rows: Array[Array[String]]{
+            Array[String]{ "Apple", "5" },
+            Array[String]{ "Pear", "12" }
+        }
+        widths: Array[tui.Constraint]{ tui.Constraint.fixed(6), tui.Constraint.fixed(4) }
+        column_alignments: Array[tui.Alignment]{ .left, .right }
+        column_spacing: 1
+    }
+    tbl.select_last()
+    assert((tbl.selected ?? 99) == 1)
+    tbl.select_first()
+    assert((tbl.selected ?? 99) == 0)
+    let tbuf = tui.Buffer.new(11, 3)
+    tbl.render(tui.Rect.new(0, 0, 11, 3), tbuf)
+    assert(tbuf.row_text(0) == "Item    Qty")
+    assert(tbuf.row_text(1) == "Apple     5")
+    assert(tbuf.row_text(2) == "Pear     12")
+
+    // List rich items and empty/null-selection handling
+    let empty_list = tui.List {}
+    empty_list.select_next()
+    empty_list.render(tui.Rect.new(0, 0, 10, 2), tui.Buffer.new(10, 2))
+    assert(!isset(empty_list.selected))
+
+    let rlist = tui.List.from_lines(Array[tui.Line]{
+        tui.Line.new().push("OK ", tui.Style.default().with_fg(tui.Color.green())).push("svc-a")
+    })
+    rlist.select(0)
+    let lbuf = tui.Buffer.new(12, 1)
+    rlist.render(tui.Rect.new(0, 0, 12, 1), lbuf)
+    assert(lbuf.row_text(0).starts_with("> OK svc-a"))
+
+    // Tabs select(index) and overflow scrolling
+    let tabs = tui.Tabs.new(Array[String]{ "Alpha", "Beta", "Gamma", "Delta" })
+    tabs.select(99)
+    assert(tabs.selected == 3)
+    let tab_buf = tui.Buffer.new(10, 1)
+    tabs.render(tui.Rect.new(0, 0, 10, 1), tab_buf)
+    assert(tab_buf.row_text(0).contains("Delta"))
+    assert(tabs.offset > 0)
+}
+
+test "TextInput combining marks, wide CJK scroll, word navigation, mask, max_length, and CRLF paste" {
+    let input = tui.TextInput.new()
+
+    // Combining mark preserved in render
+    input.set_value("e\u{0301}a")
+    let b1 = tui.Buffer.new(6, 1)
+    input.render(tui.Rect.new(0, 0, 6, 1), b1)
+    let c0 = b1.get(0, 0) ?! { assert(false) return }
+    assert(c0.symbol == "e\u{0301}")
+
+    // Wide CJK horizontal scroll (width 5 with 3 wide chars = 6 cols)
+    input.set_value("中文日")
+    let b2 = tui.Buffer.new(5, 1)
+    input.render(tui.Rect.new(0, 0, 5, 1), b2)
+    // cursor is at col 6, scroll becomes 2 -> "文日 "
+    assert(input.scroll == 2)
+    assert(b2.row_text(0) == "文日 ")
+
+    // Word navigation Ctrl+Left / Ctrl+Right
+    input.set_value("one two three")
+    input.handle_key(tui.KeyEvent.code(.left, tui.Modifiers { ctrl: true }))
+    assert(input.cursor == 8)
+    input.handle_key(tui.KeyEvent.code(.left, tui.Modifiers { ctrl: true }))
+    assert(input.cursor == 4)
+    input.handle_key(tui.KeyEvent.code(.right, tui.Modifiers { ctrl: true }))
+    assert(input.cursor == 7)
+
+    // Paste collapses CRLF into a single space and strips ESC/control bytes
+    input.clear()
+    input.handle_paste(tui.PasteEvent { text: "a\r\nb\x1b[31mc" })
+    assert(input.value == "a b[31mc")
+
+    // Password mask and max_length
+    let pw = tui.TextInput { mask: "*", max_length: 4 }
+    pw.set_value("secret123")
+    assert(pw.value == "secr" && pw.cursor == 4)
+    pw.handle_key(tui.KeyEvent.char("x"))
+    assert(pw.value == "secr")
+    let pbuf = tui.Buffer.new(8, 1)
+    pw.render(tui.Rect.new(0, 0, 8, 1), pbuf)
+    assert(pbuf.row_text(0).starts_with("****"))
+}
+
+test "Clear, Scrollbar, Spinner, Divider, Sparkline, and BarChart widgets" {
+    // Clear erases background content
+    let buf = tui.Buffer.new(10, 4)
+    buf.fill(buf.area, "X", tui.Style.default())
+    let modal_area = buf.area.centered(4, 2)
+    tui.Clear.new().render(modal_area, buf)
+    assert(buf.row_text(0) == "XXXXXXXXXX")
+    assert(buf.row_text(1) == "XXX    XXX")
+    assert(buf.row_text(2) == "XXX    XXX")
+    assert(buf.row_text(3) == "XXXXXXXXXX")
+
+    // Scrollbar vertical and horizontal
+    let sbuf = tui.Buffer.new(6, 5)
+    let vbar = tui.Scrollbar {
+        content_length: 20
+        position: 15
+        viewport_length: 5
+        begin_symbol: "▲"
+        end_symbol: "▼"
+    }
+    vbar.render(tui.Rect.new(0, 0, 1, 5), sbuf)
+    let sb0 = sbuf.get(0, 0) ?! { assert(false) return }
+    let sb3 = sbuf.get(0, 3) ?! { assert(false) return }
+    let sb4 = sbuf.get(0, 4) ?! { assert(false) return }
+    assert(sb0.symbol == "▲" && sb3.symbol == "█" && sb4.symbol == "▼")
+
+    let hbar = tui.Scrollbar.horizontal(10, 0)
+    hbar.viewport_length = 5
+    hbar.render(tui.Rect.new(0, 0, 4, 1), tui.Buffer.new(4, 1))
+
+    // Spinner ticks through frames
+    let sp = tui.Spinner.line("Loading")
+    assert(sp.current_frame() == "-")
+    sp.tick()
+    assert(sp.current_frame() == "\\")
+    let spbuf = tui.Buffer.new(12, 1)
+    sp.render(tui.Rect.new(0, 0, 12, 1), spbuf)
+    assert(spbuf.row_text(0).starts_with("\\ Loading"))
+
+    // Divider horizontal with centered label & vertical
+    let dbuf = tui.Buffer.new(10, 2)
+    tui.Divider.horizontal(" OR ").render(tui.Rect.new(0, 0, 10, 1), dbuf)
+    assert(dbuf.row_text(0) == "─── OR ───")
+    tui.Divider.vertical().render(tui.Rect.new(0, 0, 1, 2), dbuf)
+    let dv = dbuf.get(0, 1) ?! { assert(false) return }
+    assert(dv.symbol == "│")
+
+    // Sparkline single-row and multi-row
+    let spark = tui.Sparkline.new(Array[uint]{ 0, 4, 8 })
+    let spk_buf = tui.Buffer.new(4, 1)
+    spark.render(tui.Rect.new(0, 0, 4, 1), spk_buf)
+    assert(spk_buf.row_text(0) == " ▄█ ")
+
+    // BarChart
+    let chart = tui.BarChart.new(Array[tui.Bar]{
+        tui.Bar.new("A", 50),
+        tui.Bar.new("B", 100)
+    })
+    let cbuf = tui.Buffer.new(8, 4)
+    chart.render(tui.Rect.new(0, 0, 8, 4), cbuf)
+    assert(cbuf.row_text(3).contains("A") && cbuf.row_text(3).contains("B"))
+    assert(cbuf.row_text(0).contains("50") && cbuf.row_text(0).contains("100"))
+}
+
+class BatchTickApp is tui.App {
+    ticks: uint (0)
+    resizes: uint (0)
+    last_w: uint (0)
+    draws: uint (0)
+
+    + fn update(event: tui.Event) bool {
+        if event.is_tick {
+            this.ticks++
+            if this.ticks >= 1 : return false
+        }
+        let r = event.as_resize()
+        if isset(r) {
+            this.resizes++
+            this.last_w = r.width
+        }
+        return true
+    }
+
+    + fn view(frame: tui.Frame) {
+        this.draws++
+        frame.buffer.set_string(0, 0, "W=" + this.last_w.to(String), tui.Style.default())
+    }
+}
+
+test "run_app delivers TickEvents and coalesces rapid ResizeEvents" {
+    let backend = tui.TestBackend.new(20, 4)
+    // Queue 4 consecutive resizes — should coalesce to 1 ResizeEvent with final width 60!
+    backend.resize(30, 5)
+    backend.resize(40, 6)
+    backend.resize(50, 7)
+    backend.resize(60, 8)
+
+    let term = tui.Terminal.new(backend)
+    let app = BatchTickApp {}
+    tui.run_app(term, app, tui.AppOptions {
+        tick_ms: 1
+        manage_terminal: false
+        max_iterations: 0
+    }) ! { assert(false) return }
+
+    assert(app.resizes == 1)
+    assert(app.last_w == 60)
+    assert(app.ticks >= 1)
+    // Initial draw + 1 coalesced resize draw (instead of 4 separate resize draws!)
+    assert(app.draws == 2)
+}

@@ -226,3 +226,142 @@ test "SS3 navigation, modified F1-F4, and partial CSI buffering" {
     let k = ev.as_key() ?! { assert(false) return }
     assert(k.key == .right && k.modifiers.ctrl)
 }
+
+
+test "OSC, DCS, and APC terminal responses are skipped cleanly" {
+    // OSC terminated by BEL and ST, DCS terminated by ST, APC terminated by ST, surrounded by keys
+    let raw = "a\x1b]11;rgb:0000/0000/0000\x07b\x1b]2;Window Title\x1b\\c\x1bP1+r544e\x1b\\d\x1b_Gpayload\x1b\\e"
+    let events = tui.EventParser.parse_string(raw)
+    assert(events.length == 5)
+
+    let k0 = events[0].as_key() ?! { assert(false) return }
+    let k1 = events[1].as_key() ?! { assert(false) return }
+    let k2 = events[2].as_key() ?! { assert(false) return }
+    let k3 = events[3].as_key() ?! { assert(false) return }
+    let k4 = events[4].as_key() ?! { assert(false) return }
+    assert(k0.is_char("a") && k1.is_char("b") && k2.is_char("c") && k3.is_char("d") && k4.is_char("e"))
+
+    // Chunked OSC across feeds
+    let p = tui.EventParser.new()
+    p.feed_string("\x1b]10;rgb:ff/")
+    assert(!isset(p.next()))
+    p.feed_string("ff/ff\x1b\\x")
+    let ev = p.next() ?! { assert(false) return }
+    let kx = ev.as_key() ?! { assert(false) return }
+    assert(kx.is_char("x"))
+}
+
+test "Kitty key-release filtering and SGR mouse strict validation" {
+    // Kitty press (:1), repeat (:2), release (:3) -> release is ignored!
+    // Also CSI arrow release ESC[1;1:3A -> ignored!
+    let events = tui.EventParser.parse_string("\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3u\x1b[1;1:3A\x1b[98u")
+    assert(events.length == 3)
+    let e0 = events[0].as_key() ?! { assert(false) return }
+    let e1 = events[1].as_key() ?! { assert(false) return }
+    let e2 = events[2].as_key() ?! { assert(false) return }
+    assert(e0.is_char("a") && e1.is_char("a") && e2.is_char("b"))
+
+    // Malformed SGR mouse sequences must NOT emit bogus clicks at (0, 0)
+    let bad = tui.EventParser.parse_string("\x1b[<0M\x1b[<0;1M\x1b[<:;1;1M\x1b[<0;1;2;3M")
+    assert(bad.length == 4)
+    each bad as ev {
+        assert(!isset(ev.as_mouse()))
+        let k = ev.as_key() ?! { assert(false) return }
+        assert(k.key == .unknown)
+    }
+
+    // Horizontal scroll codes 66/67 must NOT map to vertical scroll_up/scroll_down
+    let hscroll = tui.EventParser.parse_string("\x1b[<66;5;5M\x1b[<67;5;5M\x1b[<64;5;5M")
+    assert(hscroll.length == 1)
+    let m = hscroll[0].as_mouse() ?! { assert(false) return }
+    assert(m.kind == .scroll_up)
+}
+
+test "Bracketed paste non-marker ESC does not stall and DoS limits bound memory" {
+    // Stray ESC + "X" (< 6 bytes) inside paste must NOT stall once end marker arrives
+    let p = tui.EventParser.new()
+    p.feed_string("\x1b[200~hello\x1bX")
+    assert(!isset(p.next()))
+    // Internal buffer should already be drained (no stall on "\x1bX")
+    assert(!p.has_pending())
+    p.feed_string("!\x1b[201~")
+    let ev = p.next() ?! { assert(false) return }
+    let paste = ev.as_paste() ?! { assert(false) return }
+    assert(paste.text == "hello\x1bX!")
+
+    // max_paste_bytes caps memory cleanly
+    let p2 = tui.EventParser.new()
+    p2.max_paste_bytes = 5
+    p2.feed_string("\x1b[200~abcdefghij\x1b[201~")
+    let ev2 = p2.next() ?! { assert(false) return }
+    let paste2 = ev2.as_paste() ?! { assert(false) return }
+    assert(paste2.text == "abcde")
+
+    // max_csi_len aborts oversized/unterminated CSI without hanging or OOM
+    let p3 = tui.EventParser.new()
+    p3.max_csi_len = 8
+    p3.feed_string("\x1b[1234567890")
+    let ev3 = p3.next() ?! { assert(false) return }
+    let k3 = ev3.as_key() ?! { assert(false) return }
+    assert(k3.key == .unknown)
+
+    // Overflowing CSI integer saturates without wraparound
+    let ov = tui.EventParser.parse_string("\x1b[99999999999999999999999999999A")
+    assert(ov.length == 1)
+    let kov = ov[0].as_key() ?! { assert(false) return }
+    assert(kov.key == .up)
+
+    // max_buffer_bytes caps feed()
+    let p4 = tui.EventParser.new()
+    p4.max_buffer_bytes = 4
+    p4.feed_string("abcdefgh")
+    let out4 = Array[tui.Event].new()
+    while true {
+        let e = p4.next()
+        if !isset(e) : break
+        out4.append(e)
+    }
+    assert(out4.length == 4)
+}
+
+test "Alt + incomplete UTF-8 rollback, reusable parse_into, and TestBackend streaming" {
+    // Alt + chunked UTF-8 "é" (0xC3 0xA9)
+    let p = tui.EventParser.new()
+    let chunk1 = [u8]{ 0x1b, 0xc3 }
+    let chunk2 = [u8]{ 0xa9 }
+    p.feed(chunk1)
+    assert(!isset(p.next()))
+    p.feed(chunk2)
+    let ev = p.next() ?! { assert(false) return }
+    let k = ev.as_key() ?! { assert(false) return }
+    assert(k.key == .char && k.text == "é" && k.modifiers.alt)
+
+    // Reusable parse_into & reset
+    let out = Array[tui.Event].new()
+    p.parse_into("ab\x1b[", out)
+    assert(out.length == 2)
+    p.parse_into("A", out)
+    assert(out.length == 3)
+    let kup = out[2].as_key() ?! { assert(false) return }
+    assert(kup.key == .up)
+
+    p.feed_string("\x1b[1;")
+    p.reset()
+    assert(!p.has_pending())
+
+    // TestBackend streaming chunked CSI across push_input / push_bytes
+    let backend = tui.TestBackend.new(20, 5)
+    backend.push_input("\x1b[1;")
+    backend.push_bytes("5C")
+    let tev = backend.read_event(0) ! { assert(false) return }
+    let tev_unwrapped = tev ?! { assert(false) return }
+    let tk = tev_unwrapped.as_key() ?! { assert(false) return }
+    assert(tk.key == .right && tk.modifiers.ctrl)
+
+    // Bare ESC flushed when read_event() has no further bytes
+    backend.push_input("\x1b")
+    let eev = backend.read_event(0) ! { assert(false) return }
+    let eev_u = eev ?! { assert(false) return }
+    let ek = eev_u.as_key() ?! { assert(false) return }
+    assert(ek.key == .esc)
+}

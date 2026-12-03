@@ -21,9 +21,13 @@ use valk.time
     + mouse: bool (false)
     /// Maximum number of loop iterations (`0` means unlimited; useful for bounded headless tests).
     + max_iterations: uint (0)
+    /// Maximum number of immediately queued events drained in a single batch before redrawing
+    /// (coalesces rapid key repeat, mouse drag, and resize bursts; `1` disables batching).
+    + max_batch_events: uint (64)
 }
 
-/// Runs an Elm/MVC-style `App` loop on `term`, handling events, periodic ticks, and diffed redraws.
+/// Runs an Elm/MVC-style `App` loop on `term`, handling events, periodic ticks, event batching
+/// / resize coalescing, and diffed redraws.
 ///
 /// When `options.manage_terminal` is `true` (the default), calls `term.setup(options.mouse)`
 /// and restores the terminal via `defer term.close()` on exit.
@@ -39,6 +43,8 @@ use valk.time
 
     let last_tick = time.mono_ms()
     let iterations: uint = 0
+    let batch_limit = options.max_batch_events == 0 ? 1 : options.max_batch_events
+    let batch = Array[Event].new(batch_limit < 64 ? batch_limit : 64)
 
     while true {
         if options.max_iterations > 0 && iterations >= options.max_iterations : break
@@ -51,21 +57,50 @@ use valk.time
             wait_ms = elapsed < options.tick_ms ? options.tick_ms - elapsed : 0
         }
 
-        let ev = term.read_event(wait_ms) !>
+        let first_ev = term.read_event(wait_ms) !>
         let dirty = false
+        let should_quit = false
 
-        if isset(ev) {
-            if !app.update(ev) : break
-            dirty = true
+        if isset(first_ev) {
+            // Drain immediately queued events into a bounded batch, coalescing consecutive ResizeEvents
+            batch.clear()
+            batch.append(first_ev)
+            let drained: uint = 1
+            while drained < batch_limit {
+                let next_ev = term.read_event(0) !>
+                if !isset(next_ev) : break
+                drained++
+                let cur_res = next_ev.as_resize()
+                if isset(cur_res) && batch.length > 0 {
+                    let prev_res = batch[batch.length - 1].as_resize()
+                    if isset(prev_res) {
+                        // Coalesce consecutive resize events into the latest dimensions
+                        batch[batch.length - 1] = next_ev
+                        continue
+                    }
+                }
+                batch.append(next_ev)
+            }
+
+            each batch as ev {
+                if !app.update(ev) {
+                    should_quit = true
+                    break
+                }
+                dirty = true
+            }
         }
 
-        if options.tick_ms > 0 {
+        if !should_quit && options.tick_ms > 0 {
             let now = time.mono_ms()
             let elapsed = now - last_tick
             if elapsed >= options.tick_ms {
                 last_tick = now
-                if !app.update(TickEvent { elapsed_ms: elapsed }) : break
-                dirty = true
+                if !app.update(TickEvent { elapsed_ms: elapsed }) {
+                    should_quit = true
+                } else {
+                    dirty = true
+                }
             }
         }
 
@@ -74,5 +109,6 @@ use valk.time
                 app.view(frame)
             }) !>
         }
+        if should_quit : break
     }
 }
