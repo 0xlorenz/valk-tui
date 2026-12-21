@@ -17,13 +17,13 @@ use valk.io
 /// Detects the active terminal `ColorProfile` from environment variables
 /// (`NO_COLOR`, `COLORTERM`, `TERM`, and `WT_SESSION` on Windows).
 + fn detect_color_profile() ColorProfile {
-    let no_color = core.getenv("NO_COLOR") !? ""
-    let colorterm = core.getenv("COLORTERM") !? ""
-    let term = core.getenv("TERM") !? ""
+    let no_color = core.getenv("NO_COLOR") ! ""
+    let colorterm = core.getenv("COLORTERM") ! ""
+    let term = core.getenv("TERM") ! ""
     let profile = detect_color_profile_from(no_color, colorterm, term)
     #if OS == "win"
     if no_color.bytes == 0 && profile != .truecolor {
-        let wt = core.getenv("WT_SESSION") !? ""
+        let wt = core.getenv("WT_SESSION") ! ""
         if wt.bytes > 0 : return .truecolor
     }
     #end

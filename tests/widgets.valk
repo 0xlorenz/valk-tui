@@ -68,7 +68,7 @@ test "List selection, highlight style, and viewport auto-scrolling" {
     assert(buf.row_text(0) == "> Alpha     ")
     assert(buf.row_text(1) == "  Beta      ")
     assert(buf.row_text(2) == "  Gamma     ")
-    let sel_cell = buf.get(0, 0) ?! { assert(false) return }
+    let sel_cell = buf.get(0, 0) ?? { assert(false) return }
     assert(sel_cell.style.reverse)
 
     // Move selection past viewport height -> auto-scrolls offset to 2
@@ -111,9 +111,9 @@ test "Table headers, column constraints, selection, and scrolling" {
     assert(buf.row_text(1) == "3   Carol ")
     assert(buf.row_text(2) == "4   Dave  ")
 
-    let hdr = buf.get(0, 0) ?! { assert(false) return }
+    let hdr = buf.get(0, 0) ?? { assert(false) return }
     assert(hdr.style.bold)
-    let sel = buf.get(0, 2) ?! { assert(false) return }
+    let sel = buf.get(0, 2) ?? { assert(false) return }
     assert(sel.style.reverse)
 }
 
@@ -150,8 +150,8 @@ test "Tabs rendering and cycling" {
     assert(buf.row_text(0) == "Home │ Logs │ Help  ")
 
     // Active tab "Logs" starts at column 7 and has highlight style
-    let inactive = buf.get(0, 0) ?! { assert(false) return }
-    let active = buf.get(7, 0) ?! { assert(false) return }
+    let inactive = buf.get(0, 0) ?? { assert(false) return }
+    let active = buf.get(7, 0) ?? { assert(false) return }
     assert(!inactive.style.reverse)
     assert(active.style.reverse && active.style.bold)
 
@@ -370,7 +370,7 @@ test "Paragraph preserves indentation, expands tabs, supports scroll_x and rich 
     assert(b3.row_text(0) == "INFO hello")
     assert(b3.row_text(1) == "world     ")
     assert(b3.row_text(2) == "       end")
-    let c_info = b3.get(0, 0) ?! { assert(false) return }
+    let c_info = b3.get(0, 0) ?? { assert(false) return }
     assert(c_info.style.fg == tui.Color.green())
 }
 
@@ -452,7 +452,7 @@ test "TextInput combining marks, wide CJK scroll, word navigation, mask, max_len
     input.set_value("e\u{0301}a")
     let b1 = tui.Buffer.new(6, 1)
     input.render(tui.Rect.new(0, 0, 6, 1), b1)
-    let c0 = b1.get(0, 0) ?! { assert(false) return }
+    let c0 = b1.get(0, 0) ?? { assert(false) return }
     assert(c0.symbol == "e\u{0301}")
 
     // Wide CJK horizontal scroll (width 5 with 3 wide chars = 6 cols)
@@ -509,9 +509,9 @@ test "Clear, Scrollbar, Spinner, Divider, Sparkline, and BarChart widgets" {
         end_symbol: "▼"
     }
     vbar.render(tui.Rect.new(0, 0, 1, 5), sbuf)
-    let sb0 = sbuf.get(0, 0) ?! { assert(false) return }
-    let sb3 = sbuf.get(0, 3) ?! { assert(false) return }
-    let sb4 = sbuf.get(0, 4) ?! { assert(false) return }
+    let sb0 = sbuf.get(0, 0) ?? { assert(false) return }
+    let sb3 = sbuf.get(0, 3) ?? { assert(false) return }
+    let sb4 = sbuf.get(0, 4) ?? { assert(false) return }
     assert(sb0.symbol == "▲" && sb3.symbol == "█" && sb4.symbol == "▼")
 
     let hbar = tui.Scrollbar.horizontal(10, 0)
@@ -532,7 +532,7 @@ test "Clear, Scrollbar, Spinner, Divider, Sparkline, and BarChart widgets" {
     tui.Divider.horizontal(" OR ").render(tui.Rect.new(0, 0, 10, 1), dbuf)
     assert(dbuf.row_text(0) == "─── OR ───")
     tui.Divider.vertical().render(tui.Rect.new(0, 0, 1, 2), dbuf)
-    let dv = dbuf.get(0, 1) ?! { assert(false) return }
+    let dv = dbuf.get(0, 1) ?? { assert(false) return }
     assert(dv.symbol == "│")
 
     // Sparkline single-row and multi-row

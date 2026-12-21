@@ -79,21 +79,21 @@ test "Buffer clipping and wide character handling" {
     assert(buf.row_text(0) == "中文日")
 
     // Trailing cell of a wide char is marked skip
-    let c0 = buf.get(0, 0) ?! { assert(false) return }
-    let c1 = buf.get(1, 0) ?! { assert(false) return }
+    let c0 = buf.get(0, 0) ?? { assert(false) return }
+    let c1 = buf.get(1, 0) ?? { assert(false) return }
     assert(c0.symbol == "中" && !c0.skip)
     assert(c1.skip)
 
     // Overwriting the trailing half of a wide char clears its leading half cleanly
     buf.set_cell(1, 0, "A", style)
-    let after0 = buf.get(0, 0) ?! { assert(false) return }
-    let after1 = buf.get(1, 0) ?! { assert(false) return }
+    let after0 = buf.get(0, 0) ?? { assert(false) return }
+    let after1 = buf.get(1, 0) ?? { assert(false) return }
     assert(after0.symbol == " " && !after0.skip)
     assert(after1.symbol == "A" && !after1.skip)
 
     // Wide char at the rightmost column does not overflow and becomes a space
     buf.set_cell(5, 1, "中", style)
-    let edge = buf.get(5, 1) ?! { assert(false) return }
+    let edge = buf.get(5, 1) ?? { assert(false) return }
     assert(edge.symbol == " " && !edge.skip)
 }
 
@@ -136,8 +136,8 @@ test "Diffed rendering emits minimal ANSI updates and full clear on resize" {
     // Resize triggers full clear + redraw at new dimensions
     backend.resize(12, 4)
     let ev = term.read_event(0) ! { assert(false) return }
-    let r = ev ?! { assert(false) return }
-    let rev = r.as_resize() ?! { assert(false) return }
+    let r = ev ?? { assert(false) return }
+    let rev = r.as_resize() ?? { assert(false) return }
     assert(rev.width == 12 && rev.height == 4)
 
     term.draw(fn(f: tui.Frame) {
@@ -259,11 +259,11 @@ test "Buffer sanitizes ESC, C0, DEL, and C1 control characters" {
 
     // Direct set_cell with ESC or control injection must strip control bytes
     buf.set_cell(0, 0, "\x1b", st)
-    let c0 = buf.get(0, 0) ?! { assert(false) return }
+    let c0 = buf.get(0, 0) ?? { assert(false) return }
     assert(c0.symbol == " ")
 
     buf.set_cell(1, 0, "\x1b[31mX", st)
-    let c1 = buf.get(1, 0) ?! { assert(false) return }
+    let c1 = buf.get(1, 0) ?? { assert(false) return }
     assert(!c1.symbol.contains("\x1b"))
     assert(c1.symbol == "[31mX")
 
@@ -279,7 +279,7 @@ test "Buffer sanitizes ESC, C0, DEL, and C1 control characters" {
     buf.clear()
     let cw = buf.set_string(0, 0, "e\u{0301}x", st)
     assert(cw == 2)
-    let ce = buf.get(0, 0) ?! { assert(false) return }
+    let ce = buf.get(0, 0) ?? { assert(false) return }
     assert(ce.symbol == "e\u{0301}")
 }
 
@@ -311,10 +311,10 @@ test "Buffer checked arithmetic, Rect.centered, wide overwrites, and helper meth
     // Cells: [0]='中', [1]=skip, [2]='文', [3]=skip
     b.set_cell(1, 0, "日", st)
     // [0] cleared to space, [1]='日', [2]=skip, [3] cleared to space!
-    let p0 = b.get(0, 0) ?! { assert(false) return }
-    let p1 = b.get(1, 0) ?! { assert(false) return }
-    let p2 = b.get(2, 0) ?! { assert(false) return }
-    let p3 = b.get(3, 0) ?! { assert(false) return }
+    let p0 = b.get(0, 0) ?? { assert(false) return }
+    let p1 = b.get(1, 0) ?? { assert(false) return }
+    let p2 = b.get(2, 0) ?? { assert(false) return }
+    let p3 = b.get(3, 0) ?? { assert(false) return }
     assert(p0.symbol == " " && !p0.skip)
     assert(p1.symbol == "日" && !p1.skip)
     assert(p2.skip)
@@ -323,8 +323,8 @@ test "Buffer checked arithmetic, Rect.centered, wide overwrites, and helper meth
     // set_style, fill, clear_rect, copy_from, write_row_text, to_plain_string, resize
     b.fill(tui.Rect.new(0, 1, 4, 1), "#", st)
     b.set_style(tui.Rect.new(1, 1, 2, 1), tui.Style.default().with_bold())
-    let s1 = b.get(1, 1) ?! { assert(false) return }
-    let s0 = b.get(0, 1) ?! { assert(false) return }
+    let s1 = b.get(1, 1) ?? { assert(false) return }
+    let s0 = b.get(0, 1) ?? { assert(false) return }
     assert(s1.style.bold && !s0.style.bold)
     b.clear_rect(tui.Rect.new(2, 1, 2, 1))
     assert(b.row_text(1) == "##    ")
@@ -353,8 +353,8 @@ test "Rich-text Span/Line rendering and io.Writer streaming APIs" {
     let w = buf.set_line(0, 0, line)
     assert(w == 6)
     assert(buf.row_text(0).starts_with("ERR ok"))
-    let c0 = buf.get(0, 0) ?! { assert(false) return }
-    let c4 = buf.get(4, 0) ?! { assert(false) return }
+    let c0 = buf.get(0, 0) ?? { assert(false) return }
+    let c4 = buf.get(4, 0) ?? { assert(false) return }
     assert(c0.style.fg == tui.Color.red() && c0.style.bold)
     assert(c4.style.fg == tui.Color.green() && !c4.style.bold)
 
@@ -383,11 +383,11 @@ test "Rich-text Span/Line rendering and io.Writer streaming APIs" {
 }
 
 test "Color.from_hex, ColorProfile detection, and color downgrading" {
-    let c1 = tui.Color.from_hex("#ff8040") ?! { assert(false) return }
+    let c1 = tui.Color.from_hex("#ff8040") ?? { assert(false) return }
     assert(c1 == tui.Color.rgb(255, 128, 64))
-    let c2 = tui.Color.from_hex("0A1b2C") ?! { assert(false) return }
+    let c2 = tui.Color.from_hex("0A1b2C") ?? { assert(false) return }
     assert(c2 == tui.Color.rgb(10, 27, 44))
-    let c3 = tui.Color.from_hex("#f0a") ?! { assert(false) return }
+    let c3 = tui.Color.from_hex("#f0a") ?? { assert(false) return }
     assert(c3 == tui.Color.rgb(255, 0, 170))
     assert(!isset(tui.Color.from_hex("")))
     assert(!isset(tui.Color.from_hex("#12345")))

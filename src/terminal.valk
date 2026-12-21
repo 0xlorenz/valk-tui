@@ -305,17 +305,18 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
             io.write_all(io.stdout(), bytes) ! throw .io_error("Failed to write to stdout")
             return
         }
-        @unsafe
         let offset: uint = 0
         let total = bytes.length
         while offset < total {
             #if OS == "win"
             let rem = total - offset
             let chunk: u32 = rem > 0x7fffffff ? 0x7fffffff : rem.to(u32)
-            let written = _write(this.out_fd, bytes.data + offset, chunk)
+            let written: i32 = 0
+            @unsafe : written = _write(this.out_fd, bytes.data + offset, chunk)
             if written <= 0 : throw .io_error("Failed to write to terminal descriptor")
             #else
-            let written = write(this.out_fd, bytes.data + offset, total - offset)
+            let written: int = 0
+            @unsafe : written = write(this.out_fd, bytes.data + offset, total - offset)
             if written < 0 {
                 if ext.get_errno() == ext.EINTR : continue
                 throw .io_error("Failed to write to terminal descriptor")
@@ -389,12 +390,13 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         this.raw_enabled = true
 
         if !this.winch_installed {
-            @unsafe
-            let action = SigAction { handler: winch_handler.@cast(ptr) }
-            let old = SigAction {}
-            if sigaction(SIGWINCH, @ref(action), @ref(old).@cast(ptr)) == 0 {
-                this.orig_winch = old
-                this.winch_installed = true
+            @unsafe {
+                let action = SigAction { handler: winch_handler.@cast(ptr) }
+                let old = SigAction {}
+                if sigaction(SIGWINCH, @ref(action), @ref(old).@cast(ptr)) == 0 {
+                    this.orig_winch = old
+                    this.winch_installed = true
+                }
             }
         }
         #elif OS == "win"
@@ -434,9 +436,8 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         this.raw_enabled = false
         #if OS == "linux" || OS == "macos"
         if this.winch_installed {
-            @unsafe
             let old = this.orig_winch
-            sigaction(SIGWINCH, @ref(old), null)
+            @unsafe : sigaction(SIGWINCH, @ref(old), null)
             this.winch_installed = false
         }
         let orig = this.orig_termios
@@ -491,7 +492,6 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
             let wait_ms = remaining
             if this.parser.has_pending() && wait_ms > 25 : wait_ms = 25
 
-            @unsafe
             #if OS == "linux" || OS == "macos"
             let poll_ms: i32 = wait_ms > i32.$max.to(uint) ? i32.$max : wait_ms.to(i32)
             let pfd = PollFd {
@@ -515,7 +515,8 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
             }
             if ready > 0 {
                 if (pfd.revents & POLLIN.to(i16)) != 0 {
-                    let n = read(this.in_fd, read_buf.data, read_buf.length)
+                    let n: int = 0
+                    @unsafe : n = read(this.in_fd, read_buf.data, read_buf.length)
                     if n > 0 {
                         this.parser.feed(read_buf.view(0, n.to(uint)))
                         let ev = this.parser.next()
@@ -550,7 +551,8 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
                 return ResizeEvent { width: cur_w, height: cur_h }
             }
             if res == 0 {
-                let n = _read(this.in_fd, read_buf.data, read_buf.length.to(u32))
+                let n: i32 = 0
+                @unsafe : n = _read(this.in_fd, read_buf.data, read_buf.length.to(u32))
                 if n > 0 {
                     this.parser.feed(read_buf.view(0, n.to(uint)))
                     let ev = this.parser.next()
