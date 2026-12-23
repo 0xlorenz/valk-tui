@@ -135,3 +135,7 @@ Generated API reference is available in [docs/api.md](docs/api.md) and [docs/api
 ## Development
 
 `make test` runs the test suite, `make lint` runs the linter with `--deny-warnings`, `make example` builds and runs the example, and `make docs` regenerates the API documentation.
+
+## License
+
+[MIT](LICENSE).
