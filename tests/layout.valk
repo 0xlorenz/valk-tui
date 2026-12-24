@@ -127,3 +127,48 @@ test "Layout.split_into zero-alloc reuse and edge cases (empty, zero-area, fill(
     }).split(tui.Rect.new(0, 0, 20, 4))
     assert(huge_w[0].width + huge_w[1].width == 20)
 }
+
+test "Layout ratio constraints, Flex modes, and 2D Grid layout" {
+    let area = tui.Rect.new(0, 0, 30, 10)
+    let ratios = tui.Layout.horizontal(Array[tui.Constraint]{
+        tui.Constraint.ratio(1, 3),
+        tui.Constraint.ratio(2, 3)
+    }).split(area)
+    assert(ratios[0] == tui.Rect.new(0, 0, 10, 10))
+    assert(ratios[1] == tui.Rect.new(10, 0, 20, 10))
+
+    // Zero denominator safely yields 0
+    let zero_den = tui.Layout.horizontal(Array[tui.Constraint]{
+        tui.Constraint.ratio(1, 0)
+    }).split(area)
+    assert(zero_den[0].width == 0)
+
+    // Flex.center, Flex.end, Flex.space_between, Flex.space_around
+    let fixed2 = Array[tui.Constraint]{ tui.Constraint.fixed(4), tui.Constraint.fixed(6) }
+    let centered = tui.Layout.horizontal(fixed2).with_flex(.center).split(tui.Rect.new(0, 0, 20, 4))
+    assert(centered[0].x == 5 && centered[1].x == 9)
+
+    let ended = tui.Layout.horizontal(fixed2).with_flex(.end).split(tui.Rect.new(0, 0, 20, 4))
+    assert(ended[0].x == 10 && ended[1].x == 14)
+
+    let between = tui.Layout.horizontal(fixed2).with_flex(.space_between).split(tui.Rect.new(0, 0, 20, 4))
+    assert(between[0].x == 0 && between[1].x == 14)
+
+    let around = tui.Layout.horizontal(Array[tui.Constraint]{
+        tui.Constraint.fixed(4),
+        tui.Constraint.fixed(4)
+    }).with_flex(.space_around).split(tui.Rect.new(0, 0, 20, 4))
+    // leftover=12 across 3 slots => 4 before, 4 between, 4 after => x=4 and x=12
+    assert(around[0].x == 4 && around[1].x == 12)
+
+    // 2D Grid layout
+    let grid = tui.Grid.new(
+        Array[tui.Constraint]{ tui.Constraint.fixed(3), tui.Constraint.fill(1) },
+        Array[tui.Constraint]{ tui.Constraint.fixed(10), tui.Constraint.fill(1) }
+    ).with_gap(1).split(tui.Rect.new(0, 0, 31, 10))
+    assert(grid.length == 2 && grid[0].length == 2 && grid[1].length == 2)
+    assert(grid[0][0] == tui.Rect.new(0, 0, 10, 3))
+    assert(grid[0][1] == tui.Rect.new(11, 0, 20, 3))
+    assert(grid[1][0] == tui.Rect.new(0, 4, 10, 6))
+    assert(grid[1][1] == tui.Rect.new(11, 4, 20, 6))
+}

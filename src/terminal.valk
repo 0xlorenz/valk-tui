@@ -10,11 +10,24 @@ value SEQ_HIDE_CURSOR ("\x1b[?25l")
 value SEQ_SHOW_CURSOR ("\x1b[?25h")
 value SEQ_ENABLE_MOUSE ("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
 value SEQ_DISABLE_MOUSE ("\x1b[?1006l\x1b[?1002l\x1b[?1000l")
+value SEQ_ENABLE_MOUSE_MOTION ("\x1b[?1000h\x1b[?1003h\x1b[?1006h")
+value SEQ_DISABLE_MOUSE_MOTION ("\x1b[?1006l\x1b[?1003l\x1b[?1000l")
+value SEQ_ENABLE_FOCUS ("\x1b[?1004h")
+value SEQ_DISABLE_FOCUS ("\x1b[?1004l")
+value SEQ_DISABLE_KITTY_KB ("\x1b[<u")
 value SEQ_ENABLE_PASTE ("\x1b[?2004h")
 value SEQ_DISABLE_PASTE ("\x1b[?2004l")
 value SEQ_RESET_STYLE ("\x1b[0m")
 value SEQ_SYNC_BEGIN ("\x1b[?2026h")
 value SEQ_SYNC_END ("\x1b[?2026l")
+
+/// Viewport presentation mode for `Terminal`.
++ enum ViewportMode {
+    /// Full terminal screen (standard TUI / alternate screen mode).
+    fullscreen
+    /// Fixed-height inline viewport rendered inside the primary scrollback buffer.
+    inline
+}
 
 /// Hardware terminal cursor shape (DECSCUSR `CSI Ps SP q`).
 + enum CursorShape {
@@ -638,6 +651,26 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         this.events.append(ev)
     }
 
+    /// Queues a `KeyEvent`.
+    + fn push_key(ev: KeyEvent) {
+        this.events.append(ev)
+    }
+
+    /// Queues a `MouseEvent`.
+    + fn push_mouse(ev: MouseEvent) {
+        this.events.append(ev)
+    }
+
+    /// Queues a `PasteEvent` containing `text`.
+    + fn push_paste(text: String) {
+        this.events.append(PasteEvent { text: text })
+    }
+
+    /// Queues a `FocusEvent`.
+    + fn push_focus(focused: bool) {
+        this.events.append(FocusEvent { focused: focused })
+    }
+
     /// Feeds raw ANSI input bytes through the persistent `EventParser` and queues all complete
     /// decoded events. Supports chunked escape sequences and UTF-8 across multiple calls.
     + fn push_bytes(bytes: local &[u8]) {
@@ -680,6 +713,9 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         this.output.clear()
     }
 }
+
+/// Alias for `TestBackend`.
++ alias MockBackend for TestBackend
 
 /// Hardware cursor position requested by a widget during rendering.
 + struct CursorPos {
@@ -731,10 +767,16 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
     /// Whether to wrap each non-empty `draw()` flush in DEC Mode 2026 synchronized output
     /// (`ESC[?2026h` ... `ESC[?2026l`) to prevent screen tearing/flicker.
     + synchronized_output: bool (false)
+    /// Presentation mode (`ViewportMode.fullscreen` or `ViewportMode.inline`).
+    + viewport_mode: ViewportMode (.fullscreen)
+    /// Viewport height in rows when `viewport_mode == ViewportMode.inline`.
+    + inline_height: uint (0)
     current: Buffer
     previous: Buffer
     out_buf: ByteBuffer
     needs_full_redraw: bool (true)
+    inline_initialized: bool (false)
+    inline_cursor_y: uint (0)
     last_cursor: ?CursorPos (null)
     cursor_shown_by_frame: bool (false)
     cursor_shape_modified: bool (false)
@@ -743,6 +785,10 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
     saved_alt_screen: bool (false)
     saved_cursor_hidden: bool (false)
     saved_mouse_enabled: bool (false)
+    saved_mouse_motion: bool (false)
+    saved_focus_enabled: bool (false)
+    saved_kitty_kb_enabled: bool (false)
+    saved_kitty_kb_flags: uint (1)
     saved_paste_enabled: bool (false)
     saved_sync_output: bool (false)
     /// Whether raw mode is currently enabled.
@@ -753,6 +799,13 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
     ~ cursor_hidden: bool (false)
     /// Whether SGR 1006 mouse tracking is currently enabled.
     ~ mouse_enabled: bool (false)
+    /// Whether all-motion (`?1003h`) mouse tracking is active.
+    ~ mouse_motion: bool (false)
+    /// Whether focus reporting (`?1004h`) is currently enabled.
+    ~ focus_enabled: bool (false)
+    /// Whether Kitty keyboard protocol enhancement is currently active.
+    ~ kitty_kb_enabled: bool (false)
+    kitty_kb_flags: uint (1)
     /// Whether bracketed paste mode is currently enabled.
     ~ paste_enabled: bool (false)
     /// Whether `close()` has been called.
@@ -763,6 +816,21 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         let w, h = backend.size()
         return Terminal {
             backend: backend
+            current: Buffer.new(w, h)
+            previous: Buffer.new(w, h)
+            out_buf: ByteBuffer.new(4096)
+        }
+    }
+
+    /// Creates an inline-viewport `Terminal` of `height` rows backed by `backend`,
+    /// rendering inside the primary scrollback without entering the alternate screen.
+    + static fn inline(backend: Backend, height: uint) Terminal {
+        let w, term_h = backend.size()
+        let h = height == 0 ? 1 : (height < term_h ? height : term_h)
+        return Terminal {
+            backend: backend
+            viewport_mode: .inline
+            inline_height: height == 0 ? 1 : height
             current: Buffer.new(w, h)
             previous: Buffer.new(w, h)
             out_buf: ByteBuffer.new(4096)
@@ -826,6 +894,21 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         this.cursor_shape_modified = shape != .default_shape
     }
 
+    /// Emits an audible/visual terminal bell (`BEL`, `0x07`).
+    + fn bell() !TuiError {
+        this.backend.write("\x07") !>
+    }
+
+    /// Copies `text` to the system clipboard via OSC 52 (`ESC]52;c;<base64>BEL`).
+    + fn set_clipboard(text: local &[u8]) !TuiError {
+        let b64_len = ((text.length + 2) / 3) * 4
+        let out = ByteBuffer.new(b64_len + 10)
+        out.write("\x1b]52;c;")
+        encode_base64_into(text, out)
+        out.write_byte(0x07)
+        this.backend.write(out.view(0, out.length)) !>
+    }
+
     /// Enables raw mode on the backend.
     + fn enter_raw_mode() !TuiError {
         if this.raw_mode : return
@@ -875,19 +958,63 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         this.backend.write(SEQ_SHOW_CURSOR) !>
     }
 
-    /// Enables SGR 1006 mouse press/release/drag/scroll reporting.
-    + fn enable_mouse() !TuiError {
-        if this.mouse_enabled : return
+    /// Enables SGR 1006 mouse tracking.
+    ///
+    /// When `any_motion` is `false` (default), enables button press/release, drag (`?1002h`),
+    /// and scroll events. When `any_motion` is `true`, also reports pointer hover moves (`?1003h`).
+    + fn enable_mouse(any_motion: bool (false)) !TuiError {
+        if this.mouse_enabled && this.mouse_motion == any_motion : return
+        if this.mouse_enabled {
+            this.disable_mouse() !>
+        }
         this.closed = false
-        this.backend.write(SEQ_ENABLE_MOUSE) !>
+        this.backend.write(any_motion ? SEQ_ENABLE_MOUSE_MOTION : SEQ_ENABLE_MOUSE) !>
         this.mouse_enabled = true
+        this.mouse_motion = any_motion
     }
 
     /// Disables SGR 1006 mouse tracking.
     + fn disable_mouse() !TuiError {
         if !this.mouse_enabled : return
+        let was_motion = this.mouse_motion
         this.mouse_enabled = false
-        this.backend.write(SEQ_DISABLE_MOUSE) !>
+        this.mouse_motion = false
+        this.backend.write(was_motion ? SEQ_DISABLE_MOUSE_MOTION : SEQ_DISABLE_MOUSE) !>
+    }
+
+    /// Enables terminal focus gain/loss events (`ESC[?1004h`).
+    + fn enable_focus_events() !TuiError {
+        if this.focus_enabled : return
+        this.closed = false
+        this.backend.write(SEQ_ENABLE_FOCUS) !>
+        this.focus_enabled = true
+    }
+
+    /// Disables terminal focus reporting (`ESC[?1004l`).
+    + fn disable_focus_events() !TuiError {
+        if !this.focus_enabled : return
+        this.focus_enabled = false
+        this.backend.write(SEQ_DISABLE_FOCUS) !>
+    }
+
+    /// Enables Kitty keyboard protocol enhancement (`CSI > <flags> u`, default flag `1`: disambiguate).
+    + fn enable_kitty_keyboard(flags: uint (1)) !TuiError {
+        if this.kitty_kb_enabled && this.kitty_kb_flags == flags : return
+        this.closed = false
+        let tmp = [u8]{ 0 x 32 }
+        let p = slice_put_bytes(tmp, 0, "\x1b[>")
+        p = slice_put_uint(tmp, p, flags)
+        p = slice_put_byte(tmp, p, 'u')
+        this.backend.write(tmp.view(0, p)) !>
+        this.kitty_kb_enabled = true
+        this.kitty_kb_flags = flags
+    }
+
+    /// Disables Kitty keyboard protocol enhancement (`CSI < u`).
+    + fn disable_kitty_keyboard() !TuiError {
+        if !this.kitty_kb_enabled : return
+        this.kitty_kb_enabled = false
+        this.backend.write(SEQ_DISABLE_KITTY_KB) !>
     }
 
     /// Enables bracketed paste mode (`ESC[?2004h`).
@@ -941,6 +1068,10 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         this.saved_alt_screen = this.alt_screen
         this.saved_cursor_hidden = this.cursor_hidden
         this.saved_mouse_enabled = this.mouse_enabled
+        this.saved_mouse_motion = this.mouse_motion
+        this.saved_focus_enabled = this.focus_enabled
+        this.saved_kitty_kb_enabled = this.kitty_kb_enabled
+        this.saved_kitty_kb_flags = this.kitty_kb_flags
         this.saved_paste_enabled = this.paste_enabled
         this.saved_sync_output = this.synchronized_output
         this.suspended = true
@@ -957,21 +1088,34 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         if this.saved_alt_screen : this.enter_alt_screen() !>
         if this.saved_cursor_hidden : this.hide_cursor() !>
         if this.saved_paste_enabled : this.enable_bracketed_paste() !>
-        if this.saved_mouse_enabled : this.enable_mouse() !>
+        if this.saved_mouse_enabled : this.enable_mouse(this.saved_mouse_motion) !>
+        if this.saved_focus_enabled : this.enable_focus_events() !>
+        if this.saved_kitty_kb_enabled : this.enable_kitty_keyboard(this.saved_kitty_kb_flags) !>
         this.needs_full_redraw = true
         this.last_cursor = null
     }
 
-    /// Restores every terminal mode enabled on this instance (mouse, paste, cursor shape, cursor,
-    /// alternate screen, style reset, and raw mode). Safe to call multiple times or in `defer`.
+    /// Restores every terminal mode enabled on this instance (mouse, focus, kitty keyboard, paste,
+    /// cursor shape, cursor, alternate screen, style reset, and raw mode). Safe to call multiple
+    /// times or in `defer`.
     + fn close() {
         if this.closed : return
         this.closed = true
         this.last_cursor = null
         this.cursor_shown_by_frame = false
         if this.mouse_enabled {
+            let was_motion = this.mouse_motion
             this.mouse_enabled = false
-            this.backend.write(SEQ_DISABLE_MOUSE) _
+            this.mouse_motion = false
+            this.backend.write(was_motion ? SEQ_DISABLE_MOUSE_MOTION : SEQ_DISABLE_MOUSE) _
+        }
+        if this.focus_enabled {
+            this.focus_enabled = false
+            this.backend.write(SEQ_DISABLE_FOCUS) _
+        }
+        if this.kitty_kb_enabled {
+            this.kitty_kb_enabled = false
+            this.backend.write(SEQ_DISABLE_KITTY_KB) _
         }
         if this.paste_enabled {
             this.paste_enabled = false
@@ -982,6 +1126,16 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
             this.backend.write(cursor_shape_seq(.default_shape)) _
         }
         this.backend.write(SEQ_RESET_STYLE) _
+        if this.viewport_mode == .inline && this.inline_initialized {
+            // Move cursor cleanly below the inline viewport so shell prompt does not overwrite it
+            let out = ByteBuffer.new(32)
+            let last_row = this.previous.height > 0 ? this.previous.height - 1 : 0
+            move_inline_row(out, this.inline_cursor_y, last_row)
+            out.write("\r\n")
+            this.backend.write(out.view(0, out.length)) _
+            this.inline_initialized = false
+            this.inline_cursor_y = 0
+        }
         if this.cursor_hidden {
             this.cursor_hidden = false
             this.backend.write(SEQ_SHOW_CURSOR) _
@@ -1019,9 +1173,17 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
     /// Renders one frame through `render_fn`, diffs against the previous frame, and flushes
     /// only the changed cells and minimal ANSI style transitions in a single write.
     ///
-    /// Uses O(1) double-buffer swapping with zero per-frame buffer copies.
-    + fn draw(render_fn: fn(Frame)()) !TuiError {
-        let w, h = this.backend.size()
+    /// Uses O(1) double-buffer swapping with zero per-frame buffer copies, and accepts a `local fn`
+    /// callback to avoid heap closure allocations.
+    + fn draw(render_fn: local fn(Frame)()) !TuiError {
+        let term_w, term_h = this.backend.size()
+        let w = term_w
+        let h = term_h
+        if this.viewport_mode == .inline {
+            let ih = this.inline_height == 0 ? 1 : this.inline_height
+            h = ih < term_h ? ih : term_h
+        }
+
         let resized = w != this.current.width || h != this.current.height
         if resized {
             this.current.resize(w, h)
@@ -1042,19 +1204,58 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         if use_sync : this.out_buf.write(SEQ_SYNC_BEGIN)
         let body_start = this.out_buf.length
 
-        this.current.diff_to_ansi_for(this.previous, this.out_buf, this.color_profile, this.needs_full_redraw)
-        let drew_cells = this.out_buf.length > body_start
+        let drew_cells = false
+        if this.viewport_mode == .inline {
+            if !this.inline_initialized && h > 0 {
+                // Reserve inline viewport rows in primary scrollback and return to row 0
+                let k: uint = 1
+                while k < h {
+                    this.out_buf.write("\r\n")
+                    k++
+                }
+                if h > 1 {
+                    this.out_buf.write("\x1b[")
+                    this.out_buf.write_uint_ascii(h - 1)
+                    this.out_buf.write("A")
+                }
+                this.out_buf.write("\r")
+                this.inline_initialized = true
+                this.inline_cursor_y = 0
+                this.needs_full_redraw = true
+            }
+            let _, end_y, wrote = this.current.diff_to_ansi_inline(
+                this.previous,
+                this.out_buf,
+                this.color_profile,
+                this.needs_full_redraw,
+                this.inline_cursor_y
+            )
+            this.inline_cursor_y = end_y
+            drew_cells = wrote
+        } else {
+            this.current.diff_to_ansi_for(this.previous, this.out_buf, this.color_profile, this.needs_full_redraw)
+            drew_cells = this.out_buf.length > body_start
+        }
 
         let cursor = frame.cursor
         if isset(cursor) {
             let prev_cur = this.last_cursor
             let same_cursor = !drew_cells && !this.cursor_hidden && isset(prev_cur) && prev_cur.equals(cursor)
             if !same_cursor {
-                this.out_buf.write("\x1b[")
-                this.out_buf.write_uint_ascii(sat_add(cursor.y, 1))
-                this.out_buf.write_byte(';')
-                this.out_buf.write_uint_ascii(sat_add(cursor.x, 1))
-                this.out_buf.write("H")
+                if this.viewport_mode == .inline {
+                    let cy = cursor.y < h ? cursor.y : (h > 0 ? h - 1 : 0)
+                    move_inline_row(this.out_buf, this.inline_cursor_y, cy)
+                    this.inline_cursor_y = cy
+                    this.out_buf.write("\x1b[")
+                    this.out_buf.write_uint_ascii(sat_add(cursor.x, 1))
+                    this.out_buf.write("G")
+                } else {
+                    this.out_buf.write("\x1b[")
+                    this.out_buf.write_uint_ascii(sat_add(cursor.y, 1))
+                    this.out_buf.write_byte(';')
+                    this.out_buf.write_uint_ascii(sat_add(cursor.x, 1))
+                    this.out_buf.write("H")
+                }
                 if this.cursor_hidden {
                     this.out_buf.write(SEQ_SHOW_CURSOR)
                     this.cursor_hidden = false
@@ -1081,5 +1282,113 @@ extern fn _write(fd: i32, buf: ptr, size: u32) int;
         this.previous = this.current
         this.current = tmp
         this.needs_full_redraw = false
+    }
+}
+
+/// Ergonomic headless test harness combining `TestBackend` and `Terminal` for deterministic
+/// snapshot and interaction tests without a TTY.
++ class TestTerminal {
+    /// Underlying mock backend capturing ANSI output and delivering simulated events.
+    + backend: TestBackend
+    /// Double-buffered terminal attached to `backend`.
+    + terminal: Terminal
+
+    /// Creates a fullscreen `TestTerminal` of `width` x `height`.
+    + static fn new(width: uint, height: uint) TestTerminal {
+        let backend = TestBackend.new(width, height)
+        return TestTerminal {
+            backend: backend
+            terminal: Terminal.new(backend)
+        }
+    }
+
+    /// Creates an inline-viewport `TestTerminal` of `width` x `height` with an inline viewport of `inline_height` rows.
+    + static fn inline(width: uint, height: uint, inline_height: uint) TestTerminal {
+        let backend = TestBackend.new(width, height)
+        return TestTerminal {
+            backend: backend
+            terminal: Terminal.inline(backend, inline_height)
+        }
+    }
+
+    /// Draws a frame through `render_fn`.
+    + fn draw(render_fn: local fn(Frame)()) !TuiError {
+        this.terminal.draw(render_fn) !>
+    }
+
+    /// Convenience helper that renders a single `widget` across the entire frame area.
+    + fn render(widget: Widget) !TuiError {
+        this.terminal.draw(fn(f: Frame) {
+            f.render(widget, f.area)
+        }) !>
+    }
+
+    /// Returns the full plain-text snapshot of the last drawn frame (`"\n"`-joined rows).
+    + fn snapshot() String {
+        return this.terminal.buffer.to_plain_string()
+    }
+
+    /// Returns the plain text of row `y` from the last drawn frame.
+    + fn row(y: uint) String {
+        return this.terminal.buffer.row_text(y)
+    }
+
+    /// Returns the styled cell at `(x, y)` from the last drawn frame, or `null` if out of bounds.
+    + fn cell(x: uint, y: uint) ?Cell {
+        return this.terminal.buffer.get(x, y)
+    }
+
+    /// Returns and clears captured ANSI output written since the last call.
+    + fn take_output() String {
+        return this.backend.take_output()
+    }
+
+    /// Feeds raw terminal input bytes into the event queue.
+    + fn push_input(raw: String) {
+        this.backend.push_input(raw)
+    }
+
+    /// Queues a typed `Event`.
+    + fn push_event(ev: Event) {
+        this.backend.push_event(ev)
+    }
+
+    /// Resizes the simulated terminal and queues a `ResizeEvent`.
+    + fn resize(width: uint, height: uint) {
+        this.backend.resize(width, height)
+    }
+}
+
+@shared B64_TABLE: [u8 x 64] (.{
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '/'
+})
+
+fn encode_base64_into(src: local &[u8], out: ByteBuffer) {
+    let len = src.length
+    let i: uint = 0
+    while i + 3 <= len {
+        let n = (src[i].to(u32) << 16) | (src[i + 1].to(u32) << 8) | src[i + 2].to(u32)
+        out.write_byte(B64_TABLE[((n >> 18) & 63).to(uint)])
+        out.write_byte(B64_TABLE[((n >> 12) & 63).to(uint)])
+        out.write_byte(B64_TABLE[((n >> 6) & 63).to(uint)])
+        out.write_byte(B64_TABLE[(n & 63).to(uint)])
+        i += 3
+    }
+    let rem = len - i
+    if rem == 1 {
+        let n = src[i].to(u32) << 16
+        out.write_byte(B64_TABLE[((n >> 18) & 63).to(uint)])
+        out.write_byte(B64_TABLE[((n >> 12) & 63).to(uint)])
+        out.write_byte('=')
+        out.write_byte('=')
+    } else if rem == 2 {
+        let n = (src[i].to(u32) << 16) | (src[i + 1].to(u32) << 8)
+        out.write_byte(B64_TABLE[((n >> 18) & 63).to(uint)])
+        out.write_byte(B64_TABLE[((n >> 12) & 63).to(uint)])
+        out.write_byte(B64_TABLE[((n >> 6) & 63).to(uint)])
+        out.write_byte('=')
     }
 }

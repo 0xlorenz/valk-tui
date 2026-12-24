@@ -365,3 +365,33 @@ test "Alt + incomplete UTF-8 rollback, reusable parse_into, and TestBackend stre
     let ek = eev_u.as_key() ?? { assert(false) return }
     assert(ek.key == .esc)
 }
+
+test "Focus events, Super modifier, Kitty Shift+Tab & PUA keys, and KeyEvent helpers" {
+    let events = tui.EventParser.parse_string(
+        "\x1b[I\x1b[O\x1b[97;9u\x1b[9;2u\x1b[57414u\x1b[57419u\x1b[57426u\x1bx"
+    )
+    assert(events.length == 8)
+
+    let f0 = events[0].as_focus() ?? { assert(false) return }
+    assert(f0.focused)
+    let f1 = events[1].as_focus() ?? { assert(false) return }
+    assert(!f1.focused)
+
+    // Kitty Super+a (mod param 9 => bits=8 => super_key=true)
+    let sup = events[2].as_key() ?? { assert(false) return }
+    assert(sup.key == .char && sup.text == "a" && sup.modifiers.super_key && !sup.modifiers.ctrl)
+
+    // Kitty Shift+Tab -> .backtab
+    let bt = events[3].as_key() ?? { assert(false) return }
+    assert(bt.key == .backtab && bt.modifiers.shift)
+
+    // Kitty keypad Enter, Up, Delete
+    let ke = events[4].as_key() ?? { assert(false) return }
+    let ku = events[5].as_key() ?? { assert(false) return }
+    let kd = events[6].as_key() ?? { assert(false) return }
+    assert(ke.is_key(.enter) && ku.is_key(.up) && kd.is_key(.delete))
+
+    // Alt+x helper
+    let ax = events[7].as_key() ?? { assert(false) return }
+    assert(ax.is_alt('x') && !ax.is_alt('y'))
+}

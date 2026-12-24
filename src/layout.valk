@@ -13,6 +13,8 @@
     fixed
     /// Percentage (`0..100`) of available space after gaps and margins.
     percent
+    /// Fractional ratio (`value / den`) of available space after gaps and margins.
+    ratio
     /// At least `value` cells; expands into leftover space when no `fill` items are present.
     min
     /// Up to `value` cells from remaining space.
@@ -21,12 +23,28 @@
     fill
 }
 
+/// Distribution strategy when allocated child sizes are smaller than the available space.
++ enum Flex {
+    /// Pack items at the start (left/top) edge (default).
+    start
+    /// Center items inside the remaining space.
+    center
+    /// Pack items at the end (right/bottom) edge.
+    end
+    /// Distribute leftover space evenly between adjacent items.
+    space_between
+    /// Distribute leftover space evenly around and between items.
+    space_around
+}
+
 /// Sizing constraint for a single child slot in a `Layout`.
 + struct Constraint {
     /// Constraint kind.
     + kind: ConstraintKind
-    /// Numeric parameter (cells, percentage, or fill weight).
+    /// Numeric parameter (cells, percentage, ratio numerator, or fill weight).
     + value: uint
+    /// Denominator for `ConstraintKind.ratio` (defaults to `1`).
+    + den: uint (1)
 
     /// Exact size of `n` cells.
     + static fn fixed(n: uint) Constraint {
@@ -36,6 +54,11 @@
     /// `p` percent (`0..100`) of the available space.
     + static fn percent(p: uint) Constraint {
         return Constraint { kind: .percent, value: p > 100 ? 100 : p }
+    }
+
+    /// Fractional `num / den` share of the available space (returns `0` when `den == 0`).
+    + static fn ratio(num: uint, den: uint) Constraint {
+        return Constraint { kind: .ratio, value: num, den: den }
     }
 
     /// At least `n` cells.
@@ -92,6 +115,8 @@
     + gap: uint (0)
     /// Outer margin inset before splitting.
     + margin: Margin (.{})
+    /// Distribution of leftover space when constraints do not fill the area.
+    + flex: Flex (.start)
     scratch_sizes: Array[uint] (.{})
 
     /// Creates a horizontal (left-to-right) layout with `constraints`.
@@ -119,6 +144,12 @@
     /// Sets a uniform outer margin on all four sides and returns `this`.
     + fn with_margin_all(n: uint) Layout {
         this.margin = Margin.all(n)
+        return this
+    }
+
+    /// Sets the `Flex` distribution mode for leftover space and returns `this`.
+    + fn with_flex(flex: Flex) Layout {
+        this.flex = flex
         return this
     }
 
@@ -164,6 +195,11 @@
                 let pct = c.value > 100 ? 100 : c.value
                 // Overflow-free exact floor(avail * pct / 100)
                 want = (avail / 100) * pct + ((avail % 100) * pct) / 100
+            } else if c.kind == .ratio {
+                if c.den > 0 {
+                    let num = c.value > c.den ? c.den : c.value
+                    want = (avail / c.den) * num + ((avail % c.den) * num) / c.den
+                }
             } else if c.kind == .min {
                 want = c.value
             }
@@ -280,8 +316,41 @@
             }
         }
 
-        // Materialize child Rects along the chosen axis
-        let cursor = this.direction == .horizontal ? inner.x : inner.y
+        // Materialize child Rects along the chosen axis, applying Flex alignment to leftover space
+        let used: uint = 0
+        i = 0
+        while i < count {
+            used = sat_add(used, sizes[i])
+            i++
+        }
+        let leftover = avail > used ? avail - used : 0
+        let base_origin = this.direction == .horizontal ? inner.x : inner.y
+        let lead_offset: uint = 0
+        let extra_gap: uint = 0
+        let gap_rem: uint = 0
+
+        if leftover > 0 && this.flex != .start {
+            if this.flex == .center {
+                lead_offset = leftover / 2
+            } else if this.flex == .end {
+                lead_offset = leftover
+            } else if this.flex == .space_between {
+                if count > 1 {
+                    extra_gap = leftover / (count - 1)
+                    gap_rem = leftover % (count - 1)
+                }
+            } else if this.flex == .space_around {
+                let slots = count + 1
+                let step = leftover / slots
+                let rem = leftover % slots
+                lead_offset = step + (rem > 0 ? 1 : 0)
+                if rem > 0 : rem--
+                extra_gap = step
+                gap_rem = rem
+            }
+        }
+
+        let cursor = sat_add(base_origin, lead_offset)
         i = 0
         while i < count {
             let sz = sizes[i]
@@ -290,8 +359,76 @@
             } else {
                 out.append(Rect.new(inner.x, cursor, inner.width, sz))
             }
-            cursor = sat_add(cursor, sat_add(sz, this.gap))
+            let step_gap = sat_add(this.gap, extra_gap)
+            if gap_rem > 0 {
+                step_gap = sat_add(step_gap, 1)
+                gap_rem--
+            }
+            cursor = sat_add(cursor, sat_add(sz, step_gap))
             i++
+        }
+    }
+}
+
+/// 2D grid layout that splits a `Rect` by row and column `Constraint`s with optional gaps and margins.
++ class Grid {
+    /// Row sizing constraints (top-to-bottom).
+    + rows: Array[Constraint] (.{})
+    /// Column sizing constraints (left-to-right).
+    + cols: Array[Constraint] (.{})
+    /// Empty rows between adjacent grid rows.
+    + row_gap: uint (0)
+    /// Empty columns between adjacent grid columns.
+    + col_gap: uint (0)
+    /// Outer margin inset before splitting.
+    + margin: Margin (.{})
+
+    /// Creates a `Grid` from row and column constraints.
+    + static fn new(rows: Array[Constraint], cols: Array[Constraint]) Grid {
+        return Grid { rows: rows, cols: cols }
+    }
+
+    /// Sets uniform row and column gaps and returns `this`.
+    + fn with_gap(gap: uint) Grid {
+        this.row_gap = gap
+        this.col_gap = gap
+        return this
+    }
+
+    /// Sets vertical gap between rows and returns `this`.
+    + fn with_row_gap(gap: uint) Grid {
+        this.row_gap = gap
+        return this
+    }
+
+    /// Sets horizontal gap between columns and returns `this`.
+    + fn with_col_gap(gap: uint) Grid {
+        this.col_gap = gap
+        return this
+    }
+
+    /// Sets outer margin and returns `this`.
+    + fn with_margin(margin: Margin) Grid {
+        this.margin = margin
+        return this
+    }
+
+    /// Splits `area` into a 2D array of cell `Rect`s indexed as `grid[row][col]`.
+    + fn split(area: Rect) Array[Array[Rect]] {
+        let out = Array[Array[Rect]].new(this.rows.length)
+        this.split_into(area, out)
+        return out
+    }
+
+    /// Splits `area` into caller-provided `out` (cleared first) as `out[row][col]`.
+    + fn split_into(area: Rect, out: Array[Array[Rect]]) {
+        out.clear()
+        if this.rows.length == 0 || this.cols.length == 0 : return
+        let inner = area.inner_margins(this.margin.top, this.margin.right, this.margin.bottom, this.margin.left)
+        let row_rects = Layout.vertical(this.rows).with_gap(this.row_gap).split(inner)
+        let col_layout = Layout.horizontal(this.cols).with_gap(this.col_gap)
+        each row_rects as rr {
+            out.append(col_layout.split(rr))
         }
     }
 }

@@ -120,10 +120,11 @@ fn ascii_lower(s: String) String {
     /// Parses a hex color string (`"#RRGGBB"`, `"RRGGBB"`, `"#RGB"`, or `"RGB"`).
     ///
     /// Returns `null` if the string is not a valid 3- or 6-digit hexadecimal RGB color.
-    + static fn from_hex(hex: String) ?Color {
+    + static fn from_hex(hex: local &[u8]) ?Color {
+        let len = hex.length
         let start: uint = 0
-        if hex.bytes > 0 && hex[0] == '#' : start = 1
-        let rem = hex.bytes - start
+        if len > 0 && hex[0] == '#' : start = 1
+        let rem = len - start
         if rem == 6 {
             let r1 = parse_hex_nibble(hex[start])
             let r2 = parse_hex_nibble(hex[start + 1])
@@ -222,31 +223,28 @@ fn ascii_lower(s: String) String {
         return Color.ansi(rgb_to_ansi16(this.r, this.g, this.b))
     }
 
-    fn write_sgr_params(out: ByteBuffer, is_bg: bool) {
+    fn write_sgr_params_in(out: local mut &[u8], pos: uint, is_bg: bool) uint {
+        let p = pos
         if this.kind == .reset {
-            out.write(is_bg ? "49" : "39")
-            return
+            return slice_put_bytes(out, p, is_bg ? "49" : "39")
         }
         if this.kind == .ansi {
             let idx = this.index.to(uint)
             if idx < 8 {
-                out.write_uint_ascii((is_bg ? 40 : 30) + idx)
-            } else {
-                out.write_uint_ascii((is_bg ? 100 : 90) + (idx - 8))
+                return slice_put_uint(out, p, (is_bg ? 40 : 30) + idx)
             }
-            return
+            return slice_put_uint(out, p, (is_bg ? 100 : 90) + (idx - 8))
         }
         if this.kind == .indexed {
-            out.write(is_bg ? "48;5;" : "38;5;")
-            out.write_uint_ascii(this.index.to(uint))
-            return
+            p = slice_put_bytes(out, p, is_bg ? "48;5;" : "38;5;")
+            return slice_put_uint(out, p, this.index.to(uint))
         }
-        out.write(is_bg ? "48;2;" : "38;2;")
-        out.write_uint_ascii(this.r.to(uint))
-        out.write_byte(';')
-        out.write_uint_ascii(this.g.to(uint))
-        out.write_byte(';')
-        out.write_uint_ascii(this.b.to(uint))
+        p = slice_put_bytes(out, p, is_bg ? "48;2;" : "38;2;")
+        p = slice_put_uint(out, p, this.r.to(uint))
+        p = slice_put_byte(out, p, ';')
+        p = slice_put_uint(out, p, this.g.to(uint))
+        p = slice_put_byte(out, p, ';')
+        return slice_put_uint(out, p, this.b.to(uint))
     }
 }
 
@@ -264,8 +262,12 @@ fn ascii_lower(s: String) String {
     + italic: bool (false)
     /// Underlined text.
     + underline: bool (false)
+    /// Slow blinking text.
+    + blink: bool (false)
     /// Swapped foreground and background colors.
     + reverse: bool (false)
+    /// Hidden / invisible text.
+    + hidden: bool (false)
     /// Struck-through text.
     + strikethrough: bool (false)
 
@@ -283,7 +285,9 @@ fn ascii_lower(s: String) String {
             dim: this.dim
             italic: this.italic
             underline: this.underline
+            blink: this.blink
             reverse: this.reverse
+            hidden: this.hidden
             strikethrough: this.strikethrough
         }
     }
@@ -330,10 +334,24 @@ fn ascii_lower(s: String) String {
         return s
     }
 
+    /// Returns a copy with `blink` set.
+    + fn with_blink(on: bool (true)) Style {
+        let s = this.clone()
+        s.blink = on
+        return s
+    }
+
     /// Returns a copy with `reverse` set.
     + fn with_reverse(on: bool (true)) Style {
         let s = this.clone()
         s.reverse = on
+        return s
+    }
+
+    /// Returns a copy with `hidden` set.
+    + fn with_hidden(on: bool (true)) Style {
+        let s = this.clone()
+        s.hidden = on
         return s
     }
 
@@ -353,7 +371,9 @@ fn ascii_lower(s: String) String {
         if other.dim : s.dim = true
         if other.italic : s.italic = true
         if other.underline : s.underline = true
+        if other.blink : s.blink = true
         if other.reverse : s.reverse = true
+        if other.hidden : s.hidden = true
         if other.strikethrough : s.strikethrough = true
         return s
     }
@@ -362,7 +382,8 @@ fn ascii_lower(s: String) String {
     + fn is_default() bool {
         return this.fg.is_reset() && this.bg.is_reset()
             && !this.bold && !this.dim && !this.italic
-            && !this.underline && !this.reverse && !this.strikethrough
+            && !this.underline && !this.blink && !this.reverse
+            && !this.hidden && !this.strikethrough
     }
 
     /// Returns whether two styles have identical colors and modifiers.
@@ -370,7 +391,8 @@ fn ascii_lower(s: String) String {
         return this.fg.equals(other.fg) && this.bg.equals(other.bg)
             && this.bold == other.bold && this.dim == other.dim
             && this.italic == other.italic && this.underline == other.underline
-            && this.reverse == other.reverse && this.strikethrough == other.strikethrough
+            && this.blink == other.blink && this.reverse == other.reverse
+            && this.hidden == other.hidden && this.strikethrough == other.strikethrough
     }
 
     /// Returns a copy of this style with colors downgraded to `profile`.
@@ -382,31 +404,50 @@ fn ascii_lower(s: String) String {
         return s
     }
 
+    /// Formats a full ANSI SGR reset-and-apply sequence into caller-provided `out` slice
+    /// without heap allocation. Returns the number of bytes written (truncated if `out` is too small).
+    + fn write_sgr_in(out: local mut &[u8]) uint {
+        let p: uint = 0
+        p = slice_put_bytes(out, p, "\x1b[0")
+        if this.bold : p = slice_put_bytes(out, p, ";1")
+        if this.dim : p = slice_put_bytes(out, p, ";2")
+        if this.italic : p = slice_put_bytes(out, p, ";3")
+        if this.underline : p = slice_put_bytes(out, p, ";4")
+        if this.blink : p = slice_put_bytes(out, p, ";5")
+        if this.reverse : p = slice_put_bytes(out, p, ";7")
+        if this.hidden : p = slice_put_bytes(out, p, ";8")
+        if this.strikethrough : p = slice_put_bytes(out, p, ";9")
+        if !this.fg.is_reset() {
+            p = slice_put_byte(out, p, ';')
+            p = this.fg.write_sgr_params_in(out, p, false)
+        }
+        if !this.bg.is_reset() {
+            p = slice_put_byte(out, p, ';')
+            p = this.bg.write_sgr_params_in(out, p, true)
+        }
+        return slice_put_byte(out, p, 'm')
+    }
+
+    /// Formats a full ANSI SGR sequence downgraded to `profile` into `out` without heap allocation.
+    + fn write_sgr_for_in(out: local mut &[u8], profile: ColorProfile) uint {
+        if profile == .truecolor : return this.write_sgr_in(out)
+        return this.downgrade(profile).write_sgr_in(out)
+    }
+
     /// Returns the full ANSI SGR reset-and-apply sequence for this style as a `String`.
     + fn to_sgr() String {
-        let out = ByteBuffer.new(32)
-        this.write_sgr(out)
+        let tmp = [u8]{ 0 x 80 }
+        let n = this.write_sgr_in(tmp)
+        let out = ByteBuffer.new(n)
+        out.write(tmp.view(0, n))
         return out.into_string()
     }
 
     /// Writes a full ANSI SGR reset-and-apply sequence for this style into `out`.
     + fn write_sgr(out: ByteBuffer) {
-        out.write("\x1b[0")
-        if this.bold : out.write(";1")
-        if this.dim : out.write(";2")
-        if this.italic : out.write(";3")
-        if this.underline : out.write(";4")
-        if this.reverse : out.write(";7")
-        if this.strikethrough : out.write(";9")
-        if !this.fg.is_reset() {
-            out.write_byte(';')
-            this.fg.write_sgr_params(out, false)
-        }
-        if !this.bg.is_reset() {
-            out.write_byte(';')
-            this.bg.write_sgr_params(out, true)
-        }
-        out.write_byte('m')
+        let tmp = [u8]{ 0 x 80 }
+        let n = this.write_sgr_in(tmp)
+        if n > 0 : out.write(tmp.view(0, n))
     }
 
     /// Writes a full ANSI SGR sequence for this style downgraded to `profile` into `out`.
@@ -418,11 +459,92 @@ fn ascii_lower(s: String) String {
         this.downgrade(profile).write_sgr(out)
     }
 
-    /// Streams a full ANSI SGR reset-and-apply sequence for this style into an `io.Writer`.
+    /// Streams a full ANSI SGR reset-and-apply sequence for this style into an `io.Writer`
+    /// without heap allocation.
     + fn write_sgr_into(out: io.Writer) !io.IoError {
-        let buf = ByteBuffer.new(48)
-        this.write_sgr(buf)
-        io.write_all(out, buf.view(0, buf.length)) !>
+        let tmp = [u8]{ 0 x 80 }
+        let n = this.write_sgr_in(tmp)
+        if n == 0 : return
+        match out {
+            ByteBuffer as bb => bb.write(tmp.view(0, n))
+            default => io.write_all(out, tmp.view(0, n)) !>
+        }
+    }
+
+    /// Formats the minimal ANSI SGR sequence transitioning from `prev` to `this` into `out`
+    /// without heap allocation. Returns `0` when `this == prev`.
+    + fn write_sgr_diff_in(prev: Style, out: local mut &[u8]) uint {
+        if this.equals(prev) : return 0
+        if this.is_default() {
+            return slice_put_bytes(out, 0, "\x1b[0m")
+        }
+
+        let p = slice_put_bytes(out, 0, "\x1b[")
+        let first = true
+
+        // Turning off bold or dim uses SGR 22, which resets both.
+        let reset_intensity = (prev.bold && !this.bold) || (prev.dim && !this.dim)
+        if reset_intensity {
+            if !first : p = slice_put_byte(out, p, ';')
+            first = false
+            p = slice_put_bytes(out, p, "22")
+        }
+        if this.bold && (!prev.bold || reset_intensity) {
+            if !first : p = slice_put_byte(out, p, ';')
+            first = false
+            p = slice_put_byte(out, p, '1')
+        }
+        if this.dim && (!prev.dim || reset_intensity) {
+            if !first : p = slice_put_byte(out, p, ';')
+            first = false
+            p = slice_put_byte(out, p, '2')
+        }
+        if this.italic != prev.italic {
+            if !first : p = slice_put_byte(out, p, ';')
+            first = false
+            p = slice_put_bytes(out, p, this.italic ? "3" : "23")
+        }
+        if this.underline != prev.underline {
+            if !first : p = slice_put_byte(out, p, ';')
+            first = false
+            p = slice_put_bytes(out, p, this.underline ? "4" : "24")
+        }
+        if this.blink != prev.blink {
+            if !first : p = slice_put_byte(out, p, ';')
+            first = false
+            p = slice_put_bytes(out, p, this.blink ? "5" : "25")
+        }
+        if this.reverse != prev.reverse {
+            if !first : p = slice_put_byte(out, p, ';')
+            first = false
+            p = slice_put_bytes(out, p, this.reverse ? "7" : "27")
+        }
+        if this.hidden != prev.hidden {
+            if !first : p = slice_put_byte(out, p, ';')
+            first = false
+            p = slice_put_bytes(out, p, this.hidden ? "8" : "28")
+        }
+        if this.strikethrough != prev.strikethrough {
+            if !first : p = slice_put_byte(out, p, ';')
+            first = false
+            p = slice_put_bytes(out, p, this.strikethrough ? "9" : "29")
+        }
+        if !this.fg.equals(prev.fg) {
+            if !first : p = slice_put_byte(out, p, ';')
+            first = false
+            p = this.fg.write_sgr_params_in(out, p, false)
+        }
+        if !this.bg.equals(prev.bg) {
+            if !first : p = slice_put_byte(out, p, ';')
+            p = this.bg.write_sgr_params_in(out, p, true)
+        }
+        return slice_put_byte(out, p, 'm')
+    }
+
+    /// Formats the minimal ANSI SGR transition downgraded to `profile` into `out` without allocation.
+    + fn write_sgr_diff_for_in(prev: Style, out: local mut &[u8], profile: ColorProfile) uint {
+        if profile == .truecolor : return this.write_sgr_diff_in(prev, out)
+        return this.downgrade(profile).write_sgr_diff_in(prev.downgrade(profile), out)
     }
 
     /// Writes the minimal ANSI SGR sequence transitioning from `prev` to `this`.
@@ -430,61 +552,9 @@ fn ascii_lower(s: String) String {
     /// Writes nothing when `this == prev`.
     + fn write_sgr_diff(prev: Style, out: ByteBuffer) {
         if this.equals(prev) : return
-        if this.is_default() {
-            out.write("\x1b[0m")
-            return
-        }
-
-        out.write("\x1b[")
-        let first = true
-
-        // Turning off bold or dim uses SGR 22, which resets both.
-        let reset_intensity = (prev.bold && !this.bold) || (prev.dim && !this.dim)
-        if reset_intensity {
-            write_sgr_sep(out, first)
-            first = false
-            out.write("22")
-        }
-        if this.bold && (!prev.bold || reset_intensity) {
-            write_sgr_sep(out, first)
-            first = false
-            out.write("1")
-        }
-        if this.dim && (!prev.dim || reset_intensity) {
-            write_sgr_sep(out, first)
-            first = false
-            out.write("2")
-        }
-        if this.italic != prev.italic {
-            write_sgr_sep(out, first)
-            first = false
-            out.write(this.italic ? "3" : "23")
-        }
-        if this.underline != prev.underline {
-            write_sgr_sep(out, first)
-            first = false
-            out.write(this.underline ? "4" : "24")
-        }
-        if this.reverse != prev.reverse {
-            write_sgr_sep(out, first)
-            first = false
-            out.write(this.reverse ? "7" : "27")
-        }
-        if this.strikethrough != prev.strikethrough {
-            write_sgr_sep(out, first)
-            first = false
-            out.write(this.strikethrough ? "9" : "29")
-        }
-        if !this.fg.equals(prev.fg) {
-            write_sgr_sep(out, first)
-            first = false
-            this.fg.write_sgr_params(out, false)
-        }
-        if !this.bg.equals(prev.bg) {
-            write_sgr_sep(out, first)
-            this.bg.write_sgr_params(out, true)
-        }
-        out.write_byte('m')
+        let tmp = [u8]{ 0 x 80 }
+        let n = this.write_sgr_diff_in(prev, tmp)
+        if n > 0 : out.write(tmp.view(0, n))
     }
 
     /// Writes the minimal ANSI SGR transition from `prev` to `this`, downgrading colors to `profile`.
@@ -496,19 +566,54 @@ fn ascii_lower(s: String) String {
         this.downgrade(profile).write_sgr_diff(prev.downgrade(profile), out)
     }
 
-    /// Streams the minimal ANSI SGR transition from `prev` to `this` into an `io.Writer`.
+    /// Streams the minimal ANSI SGR transition from `prev` to `this` into an `io.Writer`
+    /// without heap allocation.
     + fn write_sgr_diff_into(prev: Style, out: io.Writer) !io.IoError {
         if this.equals(prev) : return
-        let buf = ByteBuffer.new(48)
-        this.write_sgr_diff(prev, buf)
-        if buf.length > 0 {
-            io.write_all(out, buf.view(0, buf.length)) !>
+        let tmp = [u8]{ 0 x 80 }
+        let n = this.write_sgr_diff_in(prev, tmp)
+        if n == 0 : return
+        match out {
+            ByteBuffer as bb => bb.write(tmp.view(0, n))
+            default => io.write_all(out, tmp.view(0, n)) !>
         }
     }
 }
 
-fn write_sgr_sep(out: ByteBuffer, first: bool) {
-    if !first : out.write_byte(';')
+fn slice_put_byte(out: local mut &[u8], pos: uint, b: u8) uint {
+    if pos >= out.length : return pos
+    out[pos] = b
+    return pos + 1
+}
+
+fn slice_put_bytes(out: local mut &[u8], pos: uint, src: local &[u8]) uint {
+    let p = pos
+    let i: uint = 0
+    while i < src.length && p < out.length {
+        out[p] = src[i]
+        p++
+        i++
+    }
+    return p
+}
+
+fn slice_put_uint(out: local mut &[u8], pos: uint, n: uint) uint {
+    if n == 0 : return slice_put_byte(out, pos, '0')
+    let digits = [u8]{ 0 x 20 }
+    let count: uint = 0
+    let v = n
+    while v > 0 {
+        digits[count] = ('0'.to(uint) + (v % 10)).to(u8)
+        v = v / 10
+        count++
+    }
+    let p = pos
+    while count > 0 && p < out.length {
+        count--
+        out[p] = digits[count]
+        p++
+    }
+    return p
 }
 
 fn parse_hex_nibble(b: u8) i32 {
@@ -576,23 +681,28 @@ fn ansi256_to_rgb(index: u8) (u8, u8, u8) {
     return (r, g, b)
 }
 
+@shared ANSI16_RGB: [u8 x 48] (.{
+    0, 0, 0,
+    128, 0, 0,
+    0, 128, 0,
+    128, 128, 0,
+    0, 0, 128,
+    128, 0, 128,
+    0, 128, 128,
+    192, 192, 192,
+    128, 128, 128,
+    255, 0, 0,
+    0, 255, 0,
+    255, 255, 0,
+    0, 0, 255,
+    255, 0, 255,
+    0, 255, 255,
+    255, 255, 255
+})
+
 fn ansi16_rgb(idx: u8) (u8, u8, u8) {
-    if idx == 0 : return (0, 0, 0)
-    if idx == 1 : return (128, 0, 0)
-    if idx == 2 : return (0, 128, 0)
-    if idx == 3 : return (128, 128, 0)
-    if idx == 4 : return (0, 0, 128)
-    if idx == 5 : return (128, 0, 128)
-    if idx == 6 : return (0, 128, 128)
-    if idx == 7 : return (192, 192, 192)
-    if idx == 8 : return (128, 128, 128)
-    if idx == 9 : return (255, 0, 0)
-    if idx == 10 : return (0, 255, 0)
-    if idx == 11 : return (255, 255, 0)
-    if idx == 12 : return (0, 0, 255)
-    if idx == 13 : return (255, 0, 255)
-    if idx == 14 : return (0, 255, 255)
-    return (255, 255, 255)
+    let base = (idx & 15).to(uint) * 3
+    return (ANSI16_RGB[base], ANSI16_RGB[base + 1], ANSI16_RGB[base + 2])
 }
 
 fn rgb_to_ansi16(r: u8, g: u8, b: u8) u8 {

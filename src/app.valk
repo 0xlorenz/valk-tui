@@ -10,15 +10,24 @@ use valk.time
     + fn view(frame: Frame);
 }
 
-/// Configuration options for `run_app()`.
+/// Configuration options for `run_app()` and `run_loop()`.
 + class AppOptions {
     /// Tick interval in milliseconds (`0` disables periodic `TickEvent`s).
     + tick_ms: uint (100)
-    /// Whether `run_app()` should enter raw mode, alternate screen, hide cursor, and
-    /// restore everything automatically on exit. Set to `false` for custom or headless setups.
+    /// Whether `run_app()` should enter raw mode, alternate screen (unless `inline_height > 0`),
+    /// hide cursor, and restore everything automatically on exit. Set to `false` for custom or headless setups.
     + manage_terminal: bool (true)
     /// Whether to enable SGR 1006 mouse tracking when `manage_terminal` is true.
     + mouse: bool (false)
+    /// Whether to also track mouse hover movement (`?1003h`) when `mouse` is true.
+    + mouse_motion: bool (false)
+    /// Whether to enable terminal focus gain/loss reporting (`?1004h`) when `manage_terminal` is true.
+    + focus_events: bool (false)
+    /// Whether to enable Kitty keyboard protocol enhancement when `manage_terminal` is true.
+    + kitty_keyboard: bool (false)
+    /// When `> 0` and `manage_terminal` is true, configures an inline viewport of this height instead
+    /// of entering the alternate screen buffer.
+    + inline_height: uint (0)
     /// Maximum number of loop iterations (`0` means unlimited; useful for bounded headless tests).
     + max_iterations: uint (0)
     /// Maximum number of immediately queued events drained in a single batch before redrawing
@@ -26,20 +35,36 @@ use valk.time
     + max_batch_events: uint (64)
 }
 
-/// Runs an Elm/MVC-style `App` loop on `term`, handling events, periodic ticks, event batching
-/// / resize coalescing, and diffed redraws.
+/// Runs a functional TUI event loop on `term` using allocation-free `local fn` hooks for
+/// event handling (`on_event`) and rendering (`on_render`).
 ///
-/// When `options.manage_terminal` is `true` (the default), calls `term.setup(options.mouse)`
-/// and restores the terminal via `defer term.close()` on exit.
-+ fn run_app(term: Terminal, app: App, options: AppOptions (AppOptions{})) !TuiError {
+/// Return `false` from `on_event` to exit cleanly.
++ fn run_loop(
+    term: Terminal,
+    on_event: local fn(Event)(bool),
+    on_render: local fn(Frame)(),
+    options: AppOptions (AppOptions{})
+) !TuiError {
     if options.manage_terminal {
-        term.setup(options.mouse) !>
-        defer term.close()
+        if options.inline_height > 0 {
+            term.viewport_mode = .inline
+            term.inline_height = options.inline_height
+            term.synchronized_output = true
+            term.enter_raw_mode() !>
+            defer term.close()
+            term.hide_cursor() !>
+            term.enable_bracketed_paste() !>
+            if options.mouse : term.enable_mouse(options.mouse_motion) !>
+        } else {
+            term.setup(false) !>
+            defer term.close()
+            if options.mouse : term.enable_mouse(options.mouse_motion) !>
+        }
+        if options.focus_events : term.enable_focus_events() !>
+        if options.kitty_keyboard : term.enable_kitty_keyboard() !>
     }
 
-    term.draw(fn(frame: Frame) {
-        app.view(frame)
-    }) !>
+    term.draw(on_render) !>
 
     let last_tick = time.mono_ms()
     let iterations: uint = 0
@@ -74,7 +99,6 @@ use valk.time
                 if isset(cur_res) && batch.length > 0 {
                     let prev_res = batch[batch.length - 1].as_resize()
                     if isset(prev_res) {
-                        // Coalesce consecutive resize events into the latest dimensions
                         batch[batch.length - 1] = next_ev
                         continue
                     }
@@ -83,7 +107,7 @@ use valk.time
             }
 
             each batch as ev {
-                if !app.update(ev) {
+                if !on_event(ev) {
                     should_quit = true
                     break
                 }
@@ -96,7 +120,7 @@ use valk.time
             let elapsed = now - last_tick
             if elapsed >= options.tick_ms {
                 last_tick = now
-                if !app.update(TickEvent { elapsed_ms: elapsed }) {
+                if !on_event(TickEvent { elapsed_ms: elapsed }) {
                     should_quit = true
                 } else {
                     dirty = true
@@ -105,10 +129,22 @@ use valk.time
         }
 
         if dirty {
-            term.draw(fn(frame: Frame) {
-                app.view(frame)
-            }) !>
+            term.draw(on_render) !>
         }
         if should_quit : break
     }
+}
+
+/// Runs an Elm/MVC-style `App` loop on `term`, handling events, periodic ticks, event batching
+/// / resize coalescing, and diffed redraws.
+///
+/// When `options.manage_terminal` is `true` (the default), manages terminal setup and
+/// restores the terminal via `defer term.close()` on exit.
++ fn run_app(term: Terminal, app: App, options: AppOptions (AppOptions{})) !TuiError {
+    run_loop(
+        term,
+        fn(ev: Event) bool { return app.update(ev) },
+        fn(frame: Frame) { app.view(frame) },
+        options
+    ) !>
 }

@@ -1,0 +1,744 @@
+
+/// Centered modal dialog overlay widget with title, body text/lines, selectable action buttons,
+/// background clearing, and built-in keyboard handling.
++ class Dialog is Widget {
+    /// Dialog title displayed on the top border.
+    + title: String ("")
+    /// Plain-text dialog message body (ignored when `lines` is non-empty).
+    + message: String ("")
+    /// Optional rich-text `Line`s for the dialog body.
+    + lines: Array[Line] (.{})
+    /// Action button labels rendered along the bottom row (e.g. `["OK"]` or `["Yes", "No"]`).
+    + buttons: Array[String] (Array[String]{ "OK" })
+    /// Index of the currently focused button.
+    + focused_button: uint (0)
+    /// Set to `true` when the user presses Escape to dismiss the dialog.
+    + dismissed: bool (false)
+    /// Explicit dialog width in columns (`0` uses `width_percent` of the parent area).
+    + width: uint (0)
+    /// Explicit dialog height in rows (`0` uses `height_percent` of the parent area).
+    + height: uint (0)
+    /// Width percentage (`0..100`) when `width == 0`.
+    + width_percent: uint (60)
+    /// Height percentage (`0..100`) when `height == 0`.
+    + height_percent: uint (40)
+    /// Whether to apply dim styling to the underlying area behind the modal.
+    + dim_backdrop: bool (true)
+    /// Border style for the dialog frame.
+    + borders: BorderType (.rounded)
+    /// Base style for the dialog interior.
+    + style: Style (.{})
+    /// Style for the dialog border.
+    + border_style: Style (Style.default().with_fg(Color.cyan()))
+    /// Style for the dialog title.
+    + title_style: Style (Style.default().with_bold())
+    /// Style for unfocused buttons.
+    + button_style: Style (Style.default().with_dim())
+    /// Style for the focused button.
+    + focused_button_style: Style (Style.default().with_bold().with_reverse())
+
+    /// Creates a `Dialog` with `title`, `message`, and optional `buttons`.
+    + static fn new(title: String, message: String, buttons: Array[String] (Array[String]{ "OK" })) Dialog {
+        return Dialog {
+            title: title
+            message: message
+            buttons: buttons
+        }
+    }
+
+    /// Computes the centered modal rectangle within `area`.
+    + fn dialog_rect(area: Rect) Rect {
+        if this.width > 0 && this.height > 0 {
+            return area.centered(this.width, this.height)
+        }
+        let min_btn_w: uint = 20
+        if this.buttons.length > 0 {
+            let bw: uint = 4
+            let i: uint = 0
+            while i < this.buttons.length {
+                if i > 0 : bw += 2
+                bw = sat_add(bw, sat_add(string_width(this.buttons[i]), 4))
+                i++
+            }
+            if bw > min_btn_w : min_btn_w = bw
+        }
+        let pct_r = area.centered_percent(this.width_percent, this.height_percent)
+        let w = this.width > 0 ? this.width : (pct_r.width < min_btn_w ? min_btn_w : pct_r.width)
+        let h = this.height > 0 ? this.height : (pct_r.height < 7 ? 7 : pct_r.height)
+        return area.centered(w, h)
+    }
+
+    /// Moves button focus to the next button (wrapping around).
+    + fn select_next_button() {
+        if this.buttons.length == 0 : return
+        this.focused_button = (this.focused_button + 1) % this.buttons.length
+    }
+
+    /// Moves button focus to the previous button (wrapping around).
+    + fn select_prev_button() {
+        if this.buttons.length == 0 : return
+        this.focused_button = this.focused_button == 0 ? this.buttons.length - 1 : this.focused_button - 1
+    }
+
+    /// Handles navigation (`Left`, `Right`, `Tab`, `Backtab`), activation (`Enter`, `Space`),
+    /// and dismissal (`Esc`).
+    ///
+    /// Returns the activated button index when confirmed, or `null` otherwise (check `this.dismissed` for `Esc`).
+    + fn handle_key(ev: KeyEvent) ?uint {
+        if ev.key == .esc {
+            this.dismissed = true
+            return null
+        }
+        if ev.key == .right || ev.key == .tab {
+            this.select_next_button()
+            return null
+        }
+        if ev.key == .left || ev.key == .backtab {
+            this.select_prev_button()
+            return null
+        }
+        if ev.key == .enter || ev.is_char(" ") {
+            if this.buttons.length == 0 : return null
+            if this.focused_button >= this.buttons.length : this.focused_button = this.buttons.length - 1
+            return this.focused_button
+        }
+        return null
+    }
+
+    /// Renders the centered modal overlay (dimming backdrop if enabled, clearing modal rect,
+    /// drawing border, body, and button bar) into `buf`.
+    + fn render(area: Rect, buf: Buffer) {
+        if area.is_empty() : return
+        if this.dim_backdrop {
+            buf.set_style(area, Style.default().with_dim())
+        }
+        let rect = this.dialog_rect(area)
+        if rect.is_empty() : return
+
+        Clear.new(this.style).render(rect, buf)
+        let blk = Block {
+            title: this.title
+            title_alignment: .center
+            title_style: this.title_style
+            borders: this.borders
+            border_style: this.border_style
+            style: this.style
+            padding: Padding.xy(1, 0)
+        }
+        blk.render(rect, buf)
+        let inner = blk.inner(rect)
+        if inner.is_empty() : return
+
+        let has_buttons = this.buttons.length > 0 && inner.height >= 2
+        let body_h = has_buttons ? inner.height - 2 : inner.height
+        if body_h > 0 {
+            let body_area = Rect.new(inner.x, inner.y, inner.width, body_h)
+            let p = Paragraph {
+                text: this.message
+                lines: this.lines
+                style: this.style
+                wrap: true
+            }
+            p.render(body_area, buf)
+        }
+
+        if has_buttons {
+            let btn_y = inner.bottom() - 1
+            let total_w: uint = 0
+            let i: uint = 0
+            while i < this.buttons.length {
+                if i > 0 : total_w += 2
+                total_w = sat_add(total_w, sat_add(string_width(this.buttons[i]), 4))
+                i++
+            }
+            let x = aligned_x(inner.x, inner.width, total_w, .center)
+            let x_end = inner.right()
+            i = 0
+            while i < this.buttons.length && x < x_end {
+                if i > 0 {
+                    x = sat_add(x, 2)
+                    if x >= x_end : break
+                }
+                let is_foc = i == this.focused_button
+                let bst = is_foc
+                    ? this.style.patch(this.focused_button_style)
+                    : this.style.patch(this.button_style)
+                let label = "[ " + this.buttons[i] + " ]"
+                let wrote = buf.set_string_clipped(x, btn_y, x_end - x, label, bst)
+                x += wrote
+                i++
+            }
+        }
+    }
+}
+
+/// Alias for `Dialog`.
++ alias Modal for Dialog
+
+/// Ready-to-use confirmation modal (`Yes` / `No` or custom confirm/cancel labels) with
+/// `y`/`n`/`Enter`/`Esc` keyboard shortcuts.
++ class Confirm is Widget {
+    /// Underlying `Dialog` widget (customizable for sizing, borders, and styles).
+    + dialog: Dialog
+    /// Confirmation outcome once chosen (`true` = confirmed, `false` = cancelled, `null` = pending).
+    + result: ?bool (null)
+
+    /// Creates a `Confirm` dialog with `title`, `message`, and optional button labels.
+    + static fn new(
+        title: String,
+        message: String,
+        confirm_label: String ("Yes"),
+        cancel_label: String ("No")
+    ) Confirm {
+        return Confirm {
+            dialog: Dialog {
+                title: title
+                message: message
+                buttons: Array[String]{ confirm_label, cancel_label }
+                focused_button: 0
+            }
+        }
+    }
+
+    /// Handles `y`/`Y` (confirm), `n`/`N`/`Esc` (cancel), `Left`/`Right`/`Tab` (switch focus),
+    /// and `Enter`/`Space` (activate focused button). Returns `?bool` when resolved.
+    + fn handle_key(ev: KeyEvent) ?bool {
+        if ev.is_char("y") || ev.is_char("Y") {
+            this.result = true
+            return true
+        }
+        if ev.is_char("n") || ev.is_char("N") || ev.key == .esc {
+            this.dialog.dismissed = true
+            this.result = false
+            return false
+        }
+        let chosen = this.dialog.handle_key(ev)
+        if isset(chosen) {
+            let ok = chosen == 0
+            this.result = ok
+            return ok
+        }
+        return null
+    }
+
+    /// Renders the confirmation modal into `buf`.
+    + fn render(area: Rect, buf: Buffer) {
+        this.dialog.render(area, buf)
+    }
+}
+
+/// A single node in a hierarchical `TreeView`.
++ class TreeNode {
+    /// Display label for this node.
+    + label: String ("")
+    /// Child nodes nested under this node.
+    + children: Array[TreeNode] (.{})
+    /// Whether child nodes are currently visible.
+    + expanded: bool (false)
+    /// Optional per-node style override.
+    + style: ?Style (null)
+
+    /// Creates a leaf `TreeNode` with no children.
+    + static fn leaf(label: String, style: ?Style (null)) TreeNode {
+        return TreeNode { label: label, style: style }
+    }
+
+    /// Creates a branch `TreeNode` with child nodes and optional initial `expanded` state.
+    + static fn branch(label: String, children: Array[TreeNode] (.{}), expanded: bool (false)) TreeNode {
+        return TreeNode { label: label, children: children, expanded: expanded }
+    }
+
+    /// Appends `child` to this node's children and returns `this`.
+    + fn add_child(child: TreeNode) TreeNode {
+        this.children.append(child)
+        return this
+    }
+
+    /// Returns whether this node has no children.
+    + fn is_leaf() bool {
+        return this.children.length == 0
+    }
+}
+
+struct FlatTreeItem {
+    node: TreeNode
+    depth: uint
+}
+
+/// Collapsible hierarchical tree view widget with keyboard navigation, expand/collapse toggles,
+/// selection highlighting, and automatic viewport scrolling.
++ class TreeView is Widget {
+    /// Top-level root nodes.
+    + roots: Array[TreeNode] (.{})
+    /// Index of the currently selected visible row.
+    + selected: uint (0)
+    /// First visible row index (auto-adjusted during `render()`).
+    + offset: uint (0)
+    /// Spaces per nesting level (default `2`).
+    + indent: uint (2)
+    /// Prefix glyph shown before expanded branch nodes.
+    + expanded_symbol: String ("▾ ")
+    /// Prefix glyph shown before collapsed branch nodes.
+    + collapsed_symbol: String ("▸ ")
+    /// Prefix glyph shown before leaf nodes.
+    + leaf_symbol: String ("  ")
+    /// Prefix rendered before the selected row.
+    + highlight_symbol: String ("> ")
+    /// Base style for unselected nodes.
+    + style: Style (.{})
+    /// Style for the selected row.
+    + highlight_style: Style (Style.default().with_reverse())
+    /// Optional surrounding `Block`.
+    + block: ?Block (null)
+
+    /// Creates a `TreeView` from top-level `roots`.
+    + static fn new(roots: Array[TreeNode]) TreeView {
+        return TreeView { roots: roots }
+    }
+
+    fn flatten_visible() Array[FlatTreeItem] {
+        let out = Array[FlatTreeItem].new()
+        each this.roots as root {
+            flatten_tree_node(root, 0, out)
+        }
+        return out
+    }
+
+    /// Returns the total number of currently visible rows (respecting expanded/collapsed branches).
+    + fn visible_count() uint {
+        return this.flatten_visible().length
+    }
+
+    /// Returns the currently selected `TreeNode`, or `null` if the tree is empty.
+    + fn selected_node() ?TreeNode {
+        let flat = this.flatten_visible()
+        if flat.length == 0 : return null
+        let idx = this.selected >= flat.length ? flat.length - 1 : this.selected
+        return flat[idx].node
+    }
+
+    /// Sets the selected visible row index (clamped to bounds).
+    + fn select(index: uint) {
+        let count = this.visible_count()
+        if count == 0 {
+            this.selected = 0
+            return
+        }
+        this.selected = index >= count ? count - 1 : index
+    }
+
+    /// Moves selection down by one visible row.
+    + fn select_next() {
+        let count = this.visible_count()
+        if count == 0 : return
+        if this.selected + 1 < count : this.selected++
+    }
+
+    /// Moves selection up by one visible row.
+    + fn select_prev() {
+        if this.selected > 0 : this.selected--
+    }
+
+    /// Selects the first visible row.
+    + fn select_first() {
+        this.selected = 0
+    }
+
+    /// Selects the last visible row.
+    + fn select_last() {
+        let count = this.visible_count()
+        if count > 0 : this.selected = count - 1
+    }
+
+    /// Toggles the expanded state of the selected branch node.
+    + fn toggle_selected() {
+        let node = this.selected_node()
+        if isset(node) && !node.is_leaf() {
+            node.expanded = !node.expanded
+        }
+    }
+
+    /// Expands the selected branch node.
+    + fn expand_selected() {
+        let node = this.selected_node()
+        if isset(node) && !node.is_leaf() : node.expanded = true
+    }
+
+    /// Collapses the selected branch node.
+    + fn collapse_selected() {
+        let node = this.selected_node()
+        if isset(node) && !node.is_leaf() : node.expanded = false
+    }
+
+    /// Recursively expands every branch node in the tree.
+    + fn expand_all() {
+        each this.roots as root : set_tree_expanded_all(root, true)
+    }
+
+    /// Recursively collapses every branch node in the tree.
+    + fn collapse_all() {
+        each this.roots as root : set_tree_expanded_all(root, false)
+        let count = this.visible_count()
+        if count == 0 : this.selected = 0
+        else if this.selected >= count : this.selected = count - 1
+    }
+
+    /// Handles `Up`/`Down`/`Home`/`End` navigation, `Right` (expand), `Left` (collapse),
+    /// and `Enter`/`Space` (toggle). Returns `true` if handled.
+    + fn handle_key(ev: KeyEvent) bool {
+        if ev.key == .down || ev.is_char("j") {
+            this.select_next()
+            return true
+        }
+        if ev.key == .up || ev.is_char("k") {
+            this.select_prev()
+            return true
+        }
+        if ev.key == .home {
+            this.select_first()
+            return true
+        }
+        if ev.key == .end {
+            this.select_last()
+            return true
+        }
+        if ev.key == .right || ev.is_char("l") {
+            this.expand_selected()
+            return true
+        }
+        if ev.key == .left || ev.is_char("h") {
+            this.collapse_selected()
+            return true
+        }
+        if ev.key == .enter || ev.is_char(" ") {
+            this.toggle_selected()
+            return true
+        }
+        return false
+    }
+
+    /// Renders visible tree rows into `buf`.
+    + fn render(area: Rect, buf: Buffer) {
+        let inner = area
+        let blk = this.block
+        if isset(blk) {
+            blk.render(area, buf)
+            inner = blk.inner(area)
+        }
+        if inner.is_empty() : return
+
+        if !this.style.is_default() : buf.fill(inner, " ", this.style)
+
+        let flat = this.flatten_visible()
+        let count = flat.length
+        if count == 0 : return
+
+        if this.selected >= count : this.selected = count - 1
+        if this.selected < this.offset {
+            this.offset = this.selected
+        } else if this.selected >= this.offset + inner.height {
+            this.offset = this.selected - inner.height + 1
+        }
+        if this.offset >= count : this.offset = count - 1
+
+        let hsym_w = string_width(this.highlight_symbol)
+        let row: uint = 0
+        while row < inner.height {
+            let idx = this.offset + row
+            if idx >= count : break
+            let item = flat[idx]
+            let is_sel = idx == this.selected
+            let y = inner.y + row
+            let node_base = isset(item.node.style) ? this.style.patch(item.node.style ?? Style.default()) : this.style
+            let rstyle = is_sel ? node_base.patch(this.highlight_style) : node_base
+
+            if is_sel {
+                buf.fill(Rect.new(inner.x, y, inner.width, 1), " ", rstyle)
+            }
+
+            let x = inner.x
+            let x_end = inner.right()
+            if hsym_w > 0 && hsym_w < inner.width {
+                if is_sel {
+                    buf.set_string_clipped(x, y, hsym_w, this.highlight_symbol, rstyle)
+                }
+                x += hsym_w
+            }
+
+            let pad = sat_mul(item.depth, this.indent)
+            if pad < x_end - x {
+                x += pad
+                let icon = item.node.is_leaf()
+                    ? this.leaf_symbol
+                    : (item.node.expanded ? this.expanded_symbol : this.collapsed_symbol)
+                if icon.bytes > 0 && x < x_end {
+                    let iw = buf.set_string_clipped(x, y, x_end - x, icon, rstyle)
+                    x += iw
+                }
+                if x < x_end {
+                    buf.set_string_clipped(x, y, x_end - x, item.node.label, rstyle)
+                }
+            }
+            row++
+        }
+    }
+}
+
+fn flatten_tree_node(node: TreeNode, depth: uint, out: Array[FlatTreeItem]) {
+    out.append(FlatTreeItem { node: node, depth: depth })
+    if node.expanded {
+        each node.children as child {
+            flatten_tree_node(child, depth + 1, out)
+        }
+    }
+}
+
+fn set_tree_expanded_all(node: TreeNode, expanded: bool) {
+    if !node.is_leaf() : node.expanded = expanded
+    each node.children as child : set_tree_expanded_all(child, expanded)
+}
+
+/// Semantic color palette and style helper for consistent TUI theming.
++ class Theme {
+    /// Human-readable theme name.
+    + name: String ("default")
+    /// Primary brand/action color.
+    + primary: Color (Color.cyan())
+    /// Secondary accent color.
+    + secondary: Color (Color.blue())
+    /// Highlight/accent color.
+    + accent: Color (Color.magenta())
+    /// Base canvas background color (`Color.reset()` uses terminal default).
+    + background: Color (.{})
+    /// Elevated surface/card background color.
+    + surface: Color (.{})
+    /// Primary body text color.
+    + text: Color (.{})
+    /// Muted / secondary text color.
+    + muted: Color (Color.bright_black())
+    /// Default unfocused border color.
+    + border: Color (Color.bright_black())
+    /// Focused border color.
+    + border_focused: Color (Color.cyan())
+    /// Selected row foreground color.
+    + selection_fg: Color (Color.black())
+    /// Selected row background color.
+    + selection_bg: Color (Color.cyan())
+    /// Success semantic color.
+    + success: Color (Color.green())
+    /// Warning semantic color.
+    + warning: Color (Color.yellow())
+    /// Error semantic color.
+    + error: Color (Color.red())
+    /// Informational semantic color.
+    + info: Color (Color.blue())
+
+    /// Standard 16-color ANSI theme respecting the user's terminal palette.
+    + static fn ansi_default() Theme {
+        return Theme { name: "ansi" }
+    }
+
+    /// Balanced modern dark truecolor theme.
+    + static fn dark() Theme {
+        return Theme {
+            name: "dark"
+            primary: Color.rgb(97, 175, 239)
+            secondary: Color.rgb(86, 182, 194)
+            accent: Color.rgb(198, 120, 221)
+            background: Color.rgb(30, 34, 42)
+            surface: Color.rgb(40, 44, 52)
+            text: Color.rgb(220, 223, 228)
+            muted: Color.rgb(127, 132, 142)
+            border: Color.rgb(75, 82, 99)
+            border_focused: Color.rgb(97, 175, 239)
+            selection_fg: Color.rgb(30, 34, 42)
+            selection_bg: Color.rgb(97, 175, 239)
+            success: Color.rgb(152, 195, 121)
+            warning: Color.rgb(229, 192, 123)
+            error: Color.rgb(224, 108, 117)
+            info: Color.rgb(86, 182, 194)
+        }
+    }
+
+    /// Clean light truecolor theme.
+    + static fn light() Theme {
+        return Theme {
+            name: "light"
+            primary: Color.rgb(37, 99, 235)
+            secondary: Color.rgb(8, 145, 178)
+            accent: Color.rgb(147, 51, 234)
+            background: Color.rgb(250, 250, 250)
+            surface: Color.rgb(241, 245, 249)
+            text: Color.rgb(30, 41, 59)
+            muted: Color.rgb(100, 116, 139)
+            border: Color.rgb(203, 213, 225)
+            border_focused: Color.rgb(37, 99, 235)
+            selection_fg: Color.rgb(255, 255, 255)
+            selection_bg: Color.rgb(37, 99, 235)
+            success: Color.rgb(22, 163, 74)
+            warning: Color.rgb(202, 138, 4)
+            error: Color.rgb(220, 38, 38)
+            info: Color.rgb(2, 132, 199)
+        }
+    }
+
+    /// Arctic Nord palette preset.
+    + static fn nord() Theme {
+        return Theme {
+            name: "nord"
+            primary: Color.rgb(136, 192, 208)
+            secondary: Color.rgb(129, 161, 193)
+            accent: Color.rgb(180, 142, 173)
+            background: Color.rgb(46, 52, 64)
+            surface: Color.rgb(59, 66, 82)
+            text: Color.rgb(236, 239, 244)
+            muted: Color.rgb(129, 140, 159)
+            border: Color.rgb(76, 86, 106)
+            border_focused: Color.rgb(136, 192, 208)
+            selection_fg: Color.rgb(46, 52, 64)
+            selection_bg: Color.rgb(136, 192, 208)
+            success: Color.rgb(163, 190, 140)
+            warning: Color.rgb(235, 203, 139)
+            error: Color.rgb(191, 97, 106)
+            info: Color.rgb(129, 161, 193)
+        }
+    }
+
+    /// Dracula palette preset.
+    + static fn dracula() Theme {
+        return Theme {
+            name: "dracula"
+            primary: Color.rgb(189, 147, 249)
+            secondary: Color.rgb(139, 233, 253)
+            accent: Color.rgb(255, 121, 198)
+            background: Color.rgb(40, 42, 54)
+            surface: Color.rgb(68, 71, 90)
+            text: Color.rgb(248, 248, 242)
+            muted: Color.rgb(98, 114, 164)
+            border: Color.rgb(68, 71, 90)
+            border_focused: Color.rgb(189, 147, 249)
+            selection_fg: Color.rgb(40, 42, 54)
+            selection_bg: Color.rgb(189, 147, 249)
+            success: Color.rgb(80, 250, 123)
+            warning: Color.rgb(241, 250, 140)
+            error: Color.rgb(255, 85, 85)
+            info: Color.rgb(139, 233, 253)
+        }
+    }
+
+    /// Tokyo Night palette preset.
+    + static fn tokyo_night() Theme {
+        return Theme {
+            name: "tokyo_night"
+            primary: Color.rgb(122, 162, 247)
+            secondary: Color.rgb(125, 207, 255)
+            accent: Color.rgb(187, 154, 247)
+            background: Color.rgb(26, 27, 38)
+            surface: Color.rgb(36, 40, 59)
+            text: Color.rgb(192, 202, 245)
+            muted: Color.rgb(86, 95, 137)
+            border: Color.rgb(65, 72, 104)
+            border_focused: Color.rgb(122, 162, 247)
+            selection_fg: Color.rgb(26, 27, 38)
+            selection_bg: Color.rgb(122, 162, 247)
+            success: Color.rgb(158, 206, 106)
+            warning: Color.rgb(224, 175, 104)
+            error: Color.rgb(247, 118, 142)
+            info: Color.rgb(125, 207, 255)
+        }
+    }
+
+    /// Catppuccin Mocha palette preset.
+    + static fn catppuccin_mocha() Theme {
+        return Theme {
+            name: "catppuccin_mocha"
+            primary: Color.rgb(137, 180, 250)
+            secondary: Color.rgb(148, 226, 213)
+            accent: Color.rgb(203, 166, 247)
+            background: Color.rgb(30, 30, 46)
+            surface: Color.rgb(49, 50, 68)
+            text: Color.rgb(205, 214, 244)
+            muted: Color.rgb(147, 153, 178)
+            border: Color.rgb(88, 91, 112)
+            border_focused: Color.rgb(203, 166, 247)
+            selection_fg: Color.rgb(30, 30, 46)
+            selection_bg: Color.rgb(137, 180, 250)
+            success: Color.rgb(166, 227, 161)
+            warning: Color.rgb(249, 226, 175)
+            error: Color.rgb(243, 139, 168)
+            info: Color.rgb(137, 220, 235)
+        }
+    }
+
+    /// High-contrast accessibility theme.
+    + static fn high_contrast() Theme {
+        return Theme {
+            name: "high_contrast"
+            primary: Color.bright_yellow()
+            secondary: Color.bright_cyan()
+            accent: Color.bright_magenta()
+            background: Color.black()
+            surface: Color.black()
+            text: Color.bright_white()
+            muted: Color.white()
+            border: Color.white()
+            border_focused: Color.bright_yellow()
+            selection_fg: Color.black()
+            selection_bg: Color.bright_yellow()
+            success: Color.bright_green()
+            warning: Color.bright_yellow()
+            error: Color.bright_red()
+            info: Color.bright_cyan()
+        }
+    }
+
+    /// Base text + background style.
+    + fn base_style() Style {
+        return Style { fg: this.text, bg: this.background }
+    }
+
+    /// Elevated surface style.
+    + fn surface_style() Style {
+        return Style { fg: this.text, bg: this.surface }
+    }
+
+    /// Muted / secondary text style.
+    + fn muted_style() Style {
+        return Style { fg: this.muted, bg: this.background }
+    }
+
+    /// Primary emphasized text style.
+    + fn primary_style() Style {
+        return Style { fg: this.primary, bold: true }
+    }
+
+    /// Selection highlight style for `List`, `Table`, `Tabs`, and `TreeView`.
+    + fn highlight_style() Style {
+        return Style { fg: this.selection_fg, bg: this.selection_bg, bold: true }
+    }
+
+    /// Status bar style.
+    + fn status_style() Style {
+        return Style { fg: this.text, bg: this.surface }
+    }
+
+    /// Success text style.
+    + fn success_style() Style { return Style { fg: this.success } }
+    /// Warning text style.
+    + fn warning_style() Style { return Style { fg: this.warning } }
+    /// Error text style.
+    + fn error_style() Style { return Style { fg: this.error, bold: true } }
+    /// Info text style.
+    + fn info_style() Style { return Style { fg: this.info } }
+
+    /// Creates a themed `Block` with `title` and focused/unfocused border styling.
+    + fn block(title: String (""), focused: bool (false)) Block {
+        return Block {
+            title: title
+            title_style: Style { fg: focused ? this.primary : this.text, bold: focused }
+            borders: .rounded
+            border_style: Style { fg: focused ? this.border_focused : this.border }
+            style: this.base_style()
+        }
+    }
+}

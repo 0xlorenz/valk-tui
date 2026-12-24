@@ -491,3 +491,147 @@ test "Terminal synchronized output, title, cursor shape, suspend/resume, and inl
     assert(!backend.raw_mode)
     assert(backend.take_output().contains("\x1b[?1049l"))
 }
+
+test "Stack-buffered SGR _in/_into, blink/hidden modifiers, and diff_to_ansi_for_into" {
+    let st = tui.Style.default()
+        .with_fg(tui.Color.rgb(12, 34, 56))
+        .with_bg(tui.Color.indexed(42))
+        .with_blink()
+        .with_hidden()
+        .with_bold()
+
+    let stack_buf = [u8]{ 0 x 80 }
+    let n = st.write_sgr_in(stack_buf)
+    assert(n > 0)
+    let expected = "\x1b[0;1;5;8;38;2;12;34;56;48;5;42m"
+    assert(n == expected.bytes)
+    assert(st.to_sgr() == expected)
+
+    // Diff toggling blink/hidden off emits 25 and 28
+    let off = tui.Style.default().with_bold().with_fg(tui.Color.rgb(12, 34, 56)).with_bg(tui.Color.indexed(42))
+    let dn = off.write_sgr_diff_in(st, stack_buf)
+    assert(dn == 8) // "\x1b[25;28m"
+    let bb = ByteBuffer.new(32)
+    off.write_sgr_diff_into(st, bb) ! { assert(false) return }
+    assert(bb.to_string() == "\x1b[25;28m")
+
+    // Profile-downgraded _in and diff_to_ansi_for_into
+    let dn_nc = st.write_sgr_for_in(stack_buf, .no_color)
+    let nc_bb = ByteBuffer.new(32)
+    nc_bb.write(stack_buf.view(0, dn_nc))
+    assert(nc_bb.to_string() == "\x1b[0;1;5;8m")
+
+    let prev = tui.Buffer.new(4, 1)
+    let cur = tui.Buffer.new(4, 1)
+    cur.set_string(0, 0, "Hi", st)
+    let out = ByteBuffer.new(64)
+    cur.diff_to_ansi_for_into(prev, out, .no_color, false) ! { assert(false) return }
+    let rendered = out.to_string()
+    assert(rendered.contains("Hi") && !rendered.contains("38;2;"))
+}
+
+test "Emoji grapheme clusters (VS16, skin tone, ZWJ, flags) and extended Rect helpers" {
+    // VS16 heart: U+2764 + U+FE0F -> 2 columns in 1 cell
+    let heart = "\u{2764}\u{fe0f}"
+    assert(tui.bytes_width(heart) == 2)
+    // Skin-tone emoji: thumbs up + medium skin tone -> 2 columns in 1 cell
+    let thumbs = "\u{1f44d}\u{1f3fd}"
+    assert(tui.bytes_width(thumbs) == 2)
+    // ZWJ family sequence -> 2 columns in 1 cell
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"
+    assert(tui.bytes_width(family) == 2)
+    // Regional indicator flag pair -> 2 columns in 1 cell
+    let flag = "\u{1f1fa}\u{1f1f8}"
+    assert(tui.bytes_width(flag) == 2)
+
+    let buf = tui.Buffer.new(10, 1)
+    let cols = buf.set_string(0, 0, heart + family + "!", tui.Style.default())
+    assert(cols == 5)
+    let c0 = buf.get(0, 0) ?? { assert(false) return }
+    let c1 = buf.get(1, 0) ?? { assert(false) return }
+    let c2 = buf.get(2, 0) ?? { assert(false) return }
+    let c4 = buf.get(4, 0) ?? { assert(false) return }
+    assert(c0.symbol == heart && c1.skip)
+    assert(c2.symbol == family && c4.symbol == "!")
+
+    // Extended Rect helpers
+    let screen = tui.Rect.new(0, 0, 80, 24)
+    assert(screen.centered_percent(50, 50) == tui.Rect.new(20, 6, 40, 12))
+
+    let a = tui.Rect.new(2, 3, 4, 4)
+    let b = tui.Rect.new(5, 1, 5, 3)
+    assert(a.union(b) == tui.Rect.new(2, 1, 8, 6))
+    assert(tui.Rect.new(90, 30, 10, 5).clamp(screen) == tui.Rect.new(70, 19, 10, 5))
+    assert(a.offset(3, -10) == tui.Rect.new(5, 0, 4, 4))
+
+    let left, right = screen.split_horizontal(20)
+    assert(left == tui.Rect.new(0, 0, 20, 24) && right == tui.Rect.new(20, 0, 60, 24))
+    let top, bot = screen.split_vertical(4)
+    assert(top == tui.Rect.new(0, 0, 80, 4) && bot == tui.Rect.new(0, 4, 80, 20))
+}
+
+test "Terminal focus events, Kitty keyboard, mouse motion, bell, OSC 52 clipboard, inline viewport, and TestTerminal" {
+    let tt = tui.TestTerminal.new(20, 5)
+    let term = tt.terminal
+
+    term.enable_mouse(true) ! { assert(false) return }
+    term.enable_focus_events() ! { assert(false) return }
+    term.enable_kitty_keyboard(1) ! { assert(false) return }
+    term.bell() ! { assert(false) return }
+    term.set_clipboard("hello") ! { assert(false) return }
+
+    let out = tt.take_output()
+    assert(out.contains("\x1b[?1003h"))
+    assert(out.contains("\x1b[?1004h"))
+    assert(out.contains("\x1b[>1u"))
+    assert(out.contains("\x07"))
+    // "hello" in base64 is "aGVsbG8="
+    assert(out.contains("\x1b]52;c;aGVsbG8=\x07"))
+
+    // suspend/resume restores focus, kitty, and mouse motion
+    term.suspend() ! { assert(false) return }
+    let susp = tt.take_output()
+    assert(susp.contains("\x1b[?1003l"))
+    assert(susp.contains("\x1b[?1004l"))
+    assert(susp.contains("\x1b[<u"))
+
+    term.resume() ! { assert(false) return }
+    let res = tt.take_output()
+    assert(res.contains("\x1b[?1003h"))
+    assert(res.contains("\x1b[?1004h"))
+    assert(res.contains("\x1b[>1u"))
+
+    term.close()
+    let closed = tt.take_output()
+    assert(closed.contains("\x1b[?1004l") && closed.contains("\x1b[<u"))
+
+    // Inline viewport renders without wiping scrollback (\x1b[2J) and moves below on close
+    let it = tui.TestTerminal.inline(16, 20, 3)
+    it.draw(fn(f: tui.Frame) {
+        assert(f.area.width == 16 && f.area.height == 3)
+        f.buffer.set_string(0, 0, "Inline Row 0", tui.Style.default())
+        f.buffer.set_string(0, 2, "Inline Row 2", tui.Style.default())
+    }) ! { assert(false) return }
+    let in1 = it.take_output()
+    assert(!in1.contains("\x1b[2J"))
+    assert(in1.contains("Inline") && in1.contains("Row") && in1.contains("2"))
+    assert(it.row(0).starts_with("Inline Row 0"))
+    assert(it.row(2).starts_with("Inline Row 2"))
+
+    // Identical inline redraw emits 0 bytes
+    it.draw(fn(f: tui.Frame) {
+        f.buffer.set_string(0, 0, "Inline Row 0", tui.Style.default())
+        f.buffer.set_string(0, 2, "Inline Row 2", tui.Style.default())
+    }) ! { assert(false) return }
+    assert(it.take_output() == "")
+
+    it.terminal.close()
+    assert(it.take_output().contains("\r\n"))
+
+    // MockBackend alias works identically to TestBackend
+    let mock = tui.MockBackend.new(10, 2)
+    mock.push_focus(true)
+    let ev = mock.read_event(0) ! { assert(false) return }
+    let fe = (ev ?? { assert(false) return }).as_focus() ?? { assert(false) return }
+    assert(fe.focused)
+}

@@ -159,6 +159,22 @@
         }
     }
 
+    /// Creates a bouncing dot-bar spinner (`[=   ]`, `[ =  ]`, ...) with an optional `label`.
+    + static fn bounce(label: String ("")) Spinner {
+        return Spinner {
+            frames: Array[String]{ "⠁", "⠂", "⠄", "⡀", "⢀", "⠠", "⠐", "⠈" }
+            label: label
+        }
+    }
+
+    /// Creates a pulsing circle throbber (`◐◓◑◒`) with an optional `label`.
+    + static fn circle(label: String ("")) Spinner {
+        return Spinner {
+            frames: Array[String]{ "◐", "◓", "◑", "◒" }
+            label: label
+        }
+    }
+
     /// Creates a custom spinner with explicit `frames` and optional `label`.
     + static fn new(frames: Array[String], label: String ("")) Spinner {
         return Spinner { frames: frames, label: label }
@@ -199,6 +215,9 @@
         }
     }
 }
+
+/// Alias for `Spinner`.
++ alias Throbber for Spinner
 
 /// Horizontal or vertical divider rule with an optional aligned label.
 + class Divider is Widget {
@@ -445,6 +464,476 @@ fn vertical_block(eighths: uint) String {
             }
 
             x = sat_add(x, sat_add(bw, this.bar_gap))
+        }
+    }
+}
+
+/// Compact single-line thin progress bar widget (`━━━╸───`) with optional left label.
++ class LineGauge is Widget {
+    /// Fill ratio in `[0.0, 1.0]` (`NaN` and out-of-range values are clamped safely).
+    + ratio: f64 (0.0)
+    /// Optional label rendered before the gauge line (when empty and `show_percent` is true, renders `"{pct}%"`).
+    + label: String ("")
+    /// Whether to display percentage label when `label` is empty.
+    + show_percent: bool (true)
+    /// Symbol for the filled portion (`"━"` by default).
+    + filled_symbol: String ("━")
+    /// Symbol for the unfilled track (`"─"` by default).
+    + unfilled_symbol: String ("─")
+    /// Base style for the widget area and label.
+    + style: Style (.{})
+    /// Style for the filled portion.
+    + filled_style: Style (Style.default().with_fg(Color.cyan()))
+    /// Style for the unfilled track.
+    + unfilled_style: Style (Style.default().with_dim())
+    /// Optional surrounding `Block`.
+    + block: ?Block (null)
+
+    /// Creates a `LineGauge` initialized from a percentage (`0..100`).
+    + static fn percent(p: uint) LineGauge {
+        let clamped = p > 100 ? 100 : p
+        return LineGauge { ratio: clamped.to(f64) / 100.0 }
+    }
+
+    /// Updates `ratio` from a percentage (`0..100`).
+    + fn set_percent(p: uint) {
+        let clamped = p > 100 ? 100 : p
+        this.ratio = clamped.to(f64) / 100.0
+    }
+
+    /// Renders the single-line gauge into `buf`.
+    + fn render(area: Rect, buf: Buffer) {
+        let inner = area
+        let blk = this.block
+        if isset(blk) {
+            blk.render(area, buf)
+            inner = blk.inner(area)
+        }
+        if inner.is_empty() : return
+
+        let r = this.ratio
+        if r != r || r < 0.0 : r = 0.0
+        if r > 1.0 : r = 1.0
+
+        let y = inner.y
+        let x = inner.x
+        let x_end = inner.right()
+        if !this.style.is_default() {
+            buf.fill(Rect.new(inner.x, y, inner.width, 1), " ", this.style)
+        }
+
+        let lbl = this.label
+        if lbl.bytes == 0 && this.show_percent {
+            let pct = (r * 100.0 + 0.5).to(uint)
+            if pct > 100 : pct = 100
+            lbl = pct.to(String) + "%"
+        }
+        if lbl.bytes > 0 && x < x_end {
+            let wrote = buf.set_string_clipped(x, y, x_end - x, lbl, this.style)
+            x += wrote
+            if x < x_end {
+                buf.set_cell(x, y, " ", this.style)
+                x++
+            }
+        }
+        if x >= x_end : return
+
+        let bar_w = x_end - x
+        let filled = (r * bar_w.to(f64) + 0.5).to(uint)
+        if filled > bar_w : filled = bar_w
+
+        let fsym = this.filled_symbol.bytes > 0 ? this.filled_symbol : "━"
+        let usym = this.unfilled_symbol.bytes > 0 ? this.unfilled_symbol : "─"
+        let fstyle = this.style.patch(this.filled_style)
+        let ustyle = this.style.patch(this.unfilled_style)
+
+        let col: uint = 0
+        while col < bar_w {
+            if col < filled {
+                buf.set_cell(x + col, y, fsym, fstyle)
+            } else {
+                buf.set_cell(x + col, y, usym, ustyle)
+            }
+            col++
+        }
+    }
+}
+
+/// A single keybinding hint (`key` + `description`) for `KeyHints` and `StatusBar`.
++ struct KeyHint {
+    /// Key label (e.g. `"q"`, `"↑/↓"`, `"Ctrl+S"`).
+    + key: String ("")
+    /// Short action description (e.g. `"Quit"`, `"Move"`, `"Save"`).
+    + description: String ("")
+
+    /// Creates a `KeyHint` with `key` and `description`.
+    + static fn new(key: String, description: String) KeyHint {
+        return KeyHint { key: key, description: description }
+    }
+}
+
+/// Inline keybinding help bar rendering styled key/description pairs with graceful clipping.
++ class KeyHints is Widget {
+    /// Key hints to display left-to-right.
+    + hints: Array[KeyHint] (.{})
+    /// Base style for background and separators.
+    + style: Style (.{})
+    /// Style applied to key labels.
+    + key_style: Style (Style.default().with_bold().with_fg(Color.cyan()))
+    /// Style applied to action descriptions.
+    + desc_style: Style (Style.default().with_dim())
+    /// Separator string between adjacent hints.
+    + separator: String ("  ")
+
+    /// Creates a `KeyHints` widget from `hints`.
+    + static fn new(hints: Array[KeyHint] (.{})) KeyHints {
+        return KeyHints { hints: hints }
+    }
+
+    /// Appends a key hint and returns `this`.
+    + fn push(key: String, description: String) KeyHints {
+        this.hints.append(KeyHint.new(key, description))
+        return this
+    }
+
+    /// Renders the key hints on the first row of `area`.
+    + fn render(area: Rect, buf: Buffer) {
+        let clip = buf.area.intersection(area)
+        if clip.is_empty() : return
+        let y = area.y
+        if !this.style.is_default() {
+            buf.fill(Rect.new(area.x, y, area.width, 1), " ", this.style)
+        }
+        let x = area.x
+        let x_end = area.right()
+        let ks = this.style.patch(this.key_style)
+        let ds = this.style.patch(this.desc_style)
+        let i: uint = 0
+        while i < this.hints.length && x < x_end {
+            if i > 0 && this.separator.bytes > 0 {
+                let sw = buf.set_string_clipped(x, y, x_end - x, this.separator, this.style)
+                x += sw
+                if x >= x_end : break
+            }
+            let h = this.hints[i]
+            if h.key.bytes > 0 {
+                let kw = buf.set_string_clipped(x, y, x_end - x, h.key, ks)
+                x += kw
+            }
+            if h.description.bytes > 0 && x < x_end {
+                if h.key.bytes > 0 {
+                    buf.set_cell(x, y, " ", this.style)
+                    x++
+                }
+                if x < x_end {
+                    let dw = buf.set_string_clipped(x, y, x_end - x, h.description, ds)
+                    x += dw
+                }
+            }
+            i++
+        }
+    }
+}
+
+/// Full-width status bar with left, center, and right slots (plain text, rich `Line`, or `KeyHint`s).
++ class StatusBar is Widget {
+    /// Left-aligned plain text (ignored when `left_line` or `hints` is set).
+    + left: String ("")
+    /// Center-aligned plain text (ignored when `center_line` is set).
+    + center: String ("")
+    /// Right-aligned plain text (ignored when `right_line` is set).
+    + right: String ("")
+    /// Optional rich-text `Line` for the left slot.
+    + left_line: ?Line (null)
+    /// Optional rich-text `Line` for the center slot.
+    + center_line: ?Line (null)
+    /// Optional rich-text `Line` for the right slot.
+    + right_line: ?Line (null)
+    /// Optional keybinding hints rendered in the left slot when non-empty.
+    + hints: Array[KeyHint] (.{})
+    /// Base style for the entire status bar row.
+    + style: Style (Style.default().with_reverse())
+    /// Key style when rendering `hints`.
+    + key_style: Style (Style.default().with_bold())
+    /// Description style when rendering `hints`.
+    + desc_style: Style (.{})
+    /// Separator between `hints`.
+    + separator: String ("  ")
+
+    /// Creates a `StatusBar` with `left` and optional `right` text.
+    + static fn new(left: String (""), right: String ("")) StatusBar {
+        return StatusBar { left: left, right: right }
+    }
+
+    /// Renders the status bar on the first row of `area`.
+    + fn render(area: Rect, buf: Buffer) {
+        let clip = buf.area.intersection(area)
+        if clip.is_empty() : return
+        let y = area.y
+        buf.fill(Rect.new(area.x, y, area.width, 1), " ", this.style)
+
+        // Left slot
+        if this.hints.length > 0 {
+            let kh = KeyHints {
+                hints: this.hints
+                style: this.style
+                key_style: this.key_style
+                desc_style: this.desc_style
+                separator: this.separator
+            }
+            kh.render(Rect.new(area.x, y, area.width, 1), buf)
+        } else {
+            let ll = this.left_line
+            if isset(ll) {
+                buf.set_line_clipped(area.x, y, area.width, ll, this.style)
+            } else if this.left.bytes > 0 {
+                buf.set_string_clipped(area.x, y, area.width, this.left, this.style)
+            }
+        }
+
+        // Center slot
+        let cl = this.center_line
+        if isset(cl) {
+            let cw = cl.width()
+            let cx = aligned_x(area.x, area.width, cw, .center)
+            buf.set_line_clipped(cx, y, area.width, cl, this.style)
+        } else if this.center.bytes > 0 {
+            let cw = string_width(this.center)
+            let cx = aligned_x(area.x, area.width, cw, .center)
+            buf.set_string_clipped(cx, y, area.width, this.center, this.style)
+        }
+
+        // Right slot
+        let rl = this.right_line
+        if isset(rl) {
+            let rw = rl.width()
+            let rx = aligned_x(area.x, area.width, rw, .right)
+            buf.set_line_clipped(rx, y, area.width, rl, this.style)
+        } else if this.right.bytes > 0 {
+            let rw = string_width(this.right)
+            let rx = aligned_x(area.x, area.width, rw, .right)
+            buf.set_string_clipped(rx, y, area.width, this.right, this.style)
+        }
+    }
+}
+
+/// Severity level for a `Toast` notification.
++ enum ToastLevel {
+    /// Informational message.
+    info
+    /// Success confirmation.
+    success
+    /// Non-fatal warning.
+    warning
+    /// Error alert.
+    error
+}
+
+/// Screen anchor corner/edge for `ToastManager` overlays.
++ enum ToastPosition {
+    /// Upper-right corner (default).
+    top_right
+    /// Upper-left corner.
+    top_left
+    /// Lower-right corner.
+    bottom_right
+    /// Lower-left corner.
+    bottom_left
+    /// Top center.
+    top_center
+    /// Bottom center.
+    bottom_center
+}
+
+/// A single styled toast notification card.
++ class Toast is Widget {
+    /// Notification message body.
+    + message: String ("")
+    /// Optional title (defaults to level label such as `" Info "` when empty).
+    + title: String ("")
+    /// Severity level determining default accent color and icon.
+    + level: ToastLevel (.info)
+    /// Remaining lifetime in milliseconds (`0` means sticky until dismissed).
+    + remaining_ms: uint (3000)
+    /// Border style for the notification box.
+    + borders: BorderType (.rounded)
+    /// Optional style override for the toast border and icon (`null` uses level default).
+    + accent_style: ?Style (null)
+    /// Base style for the toast interior.
+    + style: Style (.{})
+
+    /// Creates an informational `Toast`.
+    + static fn info(message: String, duration_ms: uint (3000)) Toast {
+        return Toast { message: message, level: .info, remaining_ms: duration_ms }
+    }
+
+    /// Creates a success `Toast`.
+    + static fn success(message: String, duration_ms: uint (3000)) Toast {
+        return Toast { message: message, level: .success, remaining_ms: duration_ms }
+    }
+
+    /// Creates a warning `Toast`.
+    + static fn warning(message: String, duration_ms: uint (4000)) Toast {
+        return Toast { message: message, level: .warning, remaining_ms: duration_ms }
+    }
+
+    /// Creates an error `Toast`.
+    + static fn error(message: String, duration_ms: uint (5000)) Toast {
+        return Toast { message: message, level: .error, remaining_ms: duration_ms }
+    }
+
+    fn effective_accent() Style {
+        let ov = this.accent_style
+        if isset(ov) : return ov
+        if this.level == .success : return Style.default().with_fg(Color.green())
+        if this.level == .warning : return Style.default().with_fg(Color.yellow())
+        if this.level == .error : return Style.default().with_fg(Color.red())
+        return Style.default().with_fg(Color.cyan())
+    }
+
+    fn effective_title() String {
+        if this.title.bytes > 0 : return this.title
+        if this.level == .success : return " ✓ Success "
+        if this.level == .warning : return " ! Warning "
+        if this.level == .error : return " ✕ Error "
+        return " ℹ Info "
+    }
+
+    /// Renders this toast overlay card (erasing background cells first) into `buf`.
+    + fn render(area: Rect, buf: Buffer) {
+        if area.is_empty() : return
+        Clear.new(this.style).render(area, buf)
+        let accent = this.effective_accent()
+        let blk = Block {
+            title: this.effective_title()
+            title_style: accent.with_bold()
+            borders: this.borders
+            border_style: accent
+            style: this.style
+            padding: Padding.xy(1, 0)
+        }
+        let p = Paragraph {
+            text: this.message
+            style: this.style
+            wrap: true
+            block: blk
+        }
+        p.render(area, buf)
+    }
+}
+
+/// Manages a stack of timed toast notifications and renders them as corner overlays.
++ class ToastManager is Widget {
+    /// Active notifications in display order.
+    + toasts: Array[Toast] (.{})
+    /// Corner/edge anchor for rendering toasts.
+    + position: ToastPosition (.top_right)
+    /// Maximum number of simultaneous visible toasts.
+    + max_visible: uint (4)
+    /// Maximum width in columns of each toast card.
+    + max_width: uint (42)
+    /// Margin in cells from the screen edges.
+    + margin: uint (1)
+
+    /// Creates an empty `ToastManager`.
+    + static fn new(position: ToastPosition (.top_right)) ToastManager {
+        return ToastManager { position: position }
+    }
+
+    /// Pushes a `Toast` onto the notification stack.
+    + fn push(toast: Toast) {
+        this.toasts.append(toast)
+    }
+
+    /// Pushes an info notification.
+    + fn info(message: String, duration_ms: uint (3000)) {
+        this.push(Toast.info(message, duration_ms))
+    }
+
+    /// Pushes a success notification.
+    + fn success(message: String, duration_ms: uint (3000)) {
+        this.push(Toast.success(message, duration_ms))
+    }
+
+    /// Pushes a warning notification.
+    + fn warning(message: String, duration_ms: uint (4000)) {
+        this.push(Toast.warning(message, duration_ms))
+    }
+
+    /// Pushes an error notification.
+    + fn error(message: String, duration_ms: uint (5000)) {
+        this.push(Toast.error(message, duration_ms))
+    }
+
+    /// Returns the number of active toasts.
+    + fn count() uint {
+        return this.toasts.length
+    }
+
+    /// Removes all active toasts.
+    + fn clear() {
+        this.toasts.clear()
+    }
+
+    /// Advances toast lifetimes by `elapsed_ms` and removes expired non-sticky toasts.
+    /// Returns `true` if any toast expired.
+    + fn tick(elapsed_ms: uint) bool {
+        if this.toasts.length == 0 || elapsed_ms == 0 : return false
+        let kept = Array[Toast].new(this.toasts.length)
+        let removed = false
+        each this.toasts as t {
+            if t.remaining_ms == 0 {
+                kept.append(t)
+            } else if t.remaining_ms <= elapsed_ms {
+                removed = true
+            } else {
+                t.remaining_ms -= elapsed_ms
+                kept.append(t)
+            }
+        }
+        if removed : this.toasts = kept
+        return removed
+    }
+
+    /// Renders active toast cards stacked at `this.position` inside `area`.
+    + fn render(area: Rect, buf: Buffer) {
+        if area.is_empty() || this.toasts.length == 0 : return
+        let usable = area.inner(this.margin, this.margin)
+        if usable.width < 6 || usable.height < 3 : return
+
+        let card_w = this.max_width < usable.width ? this.max_width : usable.width
+        let limit = this.max_visible == 0 ? this.toasts.length : this.max_visible
+        let is_bottom = this.position == .bottom_right || this.position == .bottom_left || this.position == .bottom_center
+
+        let card_x = usable.x
+        if this.position == .top_right || this.position == .bottom_right {
+            card_x = usable.right() - card_w
+        } else if this.position == .top_center || this.position == .bottom_center {
+            card_x = usable.x + (usable.width - card_w) / 2
+        }
+
+        let cur_y = is_bottom ? usable.bottom() : usable.y
+        let shown: uint = 0
+        let i: uint = 0
+        while i < this.toasts.length && shown < limit {
+            let t = this.toasts[i]
+            let inner_w = card_w > 4 ? card_w - 4 : 1
+            let p = Paragraph.new(t.message)
+            let wrapped = p.wrapped_lines(inner_w)
+            let lines_h = wrapped.length == 0 ? 1 : (wrapped.length > 4 ? 4 : wrapped.length)
+            let card_h = lines_h + 2
+
+            if is_bottom {
+                if cur_y < usable.y + card_h : break
+                cur_y -= card_h
+                t.render(Rect.new(card_x, cur_y, card_w, card_h), buf)
+            } else {
+                if cur_y + card_h > usable.bottom() : break
+                t.render(Rect.new(card_x, cur_y, card_w, card_h), buf)
+                cur_y += card_h
+            }
+            shown++
+            i++
         }
     }
 }

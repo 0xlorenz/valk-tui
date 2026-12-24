@@ -27,6 +27,10 @@
     double
     /// Heavy / thick box drawing (`┏━┓┃┗┛`).
     thick
+    /// Dashed single-line box drawing (`┌┄┐┆└┘`).
+    dashed
+    /// Plain ASCII border (`+-+|+-+`) for legacy non-UTF-8 terminals.
+    ascii
 }
 
 /// Selective border edge mask for `Block` (defaults to all four sides enabled).
@@ -109,6 +113,18 @@ fn border_chars(kind: BorderType) BorderChars {
         return BorderChars {
             top_left: "┏", top_right: "┓", bottom_left: "┗", bottom_right: "┛",
             horizontal: "━", vertical: "┃"
+        }
+    }
+    if kind == .dashed {
+        return BorderChars {
+            top_left: "┌", top_right: "┐", bottom_left: "└", bottom_right: "┘",
+            horizontal: "┄", vertical: "┆"
+        }
+    }
+    if kind == .ascii {
+        return BorderChars {
+            top_left: "+", top_right: "+", bottom_left: "+", bottom_right: "+",
+            horizontal: "-", vertical: "|"
         }
     }
     return BorderChars {
@@ -924,6 +940,8 @@ fn wrap_styled_line(line: Line, max_width: uint, out: Array[Line], max_lines: ui
 + class Table is Widget {
     /// Optional column header labels.
     + headers: Array[String] (.{})
+    /// Optional column footer labels rendered sticky at the bottom of the table.
+    + footer: Array[String] (.{})
     /// Table body rows; each row is an array of column cell strings.
     + rows: Array[Array[String]] (.{})
     /// Sizing constraints for each column (defaults to equal `Constraint.fill(1)` if empty).
@@ -938,8 +956,12 @@ fn wrap_styled_line(line: Line, max_width: uint, out: Array[Line], max_lines: ui
     + offset: uint (0)
     /// Style for normal body cells.
     + style: Style (.{})
+    /// Optional alternating style applied to odd-indexed unselected rows (zebra striping).
+    + alt_row_style: ?Style (null)
     /// Style for the header row.
     + header_style: Style (Style.default().with_bold())
+    /// Style for the optional footer row.
+    + footer_style: Style (Style.default().with_bold())
     /// Style for the selected body row.
     + highlight_style: Style (Style.default().with_reverse())
     /// Optional prefix shown on the selected row.
@@ -1041,49 +1063,74 @@ fn wrap_styled_line(line: Line, max_width: uint, out: Array[Line], max_lines: ui
             body_height--
         }
 
-        let count = this.rows.length
-        if count == 0 || body_height == 0 : return
-
-        let sel = this.selected
-        if isset(sel) {
-            if sel >= count {
-                sel = count - 1
-                this.selected = sel
-            }
-            if sel < this.offset {
-                this.offset = sel
-            } else if sel >= this.offset + body_height {
-                this.offset = sel - body_height + 1
-            }
+        // Reserve bottom row for footer if present
+        let has_footer = this.footer.length > 0 && body_height > 0
+        let footer_y = inner.bottom() - 1
+        if has_footer {
+            body_height--
         }
-        if this.offset >= count : this.offset = count - 1
 
-        let r: uint = 0
-        while r < body_height {
-            let idx = this.offset + r
-            if idx >= count : break
-            let y = cur_y + r
-            let is_sel = isset(sel) && sel == idx
-            let rstyle = is_sel ? this.style.patch(this.highlight_style) : this.style
-
-            if is_sel {
-                buf.fill(Rect.new(inner.x, y, inner.width, 1), " ", rstyle)
-                if sym_w > 0 && sym_w < inner.width {
-                    buf.set_string_clipped(inner.x, y, sym_w, this.highlight_symbol, rstyle)
+        let count = this.rows.length
+        if count > 0 && body_height > 0 {
+            let sel = this.selected
+            if isset(sel) {
+                if sel >= count {
+                    sel = count - 1
+                    this.selected = sel
+                }
+                if sel < this.offset {
+                    this.offset = sel
+                } else if sel >= this.offset + body_height {
+                    this.offset = sel - body_height + 1
                 }
             }
+            if this.offset >= count : this.offset = count - 1
 
-            let row_cells = this.rows[idx]
+            let alt_st = this.alt_row_style
+            let r: uint = 0
+            while r < body_height {
+                let idx = this.offset + r
+                if idx >= count : break
+                let y = cur_y + r
+                let is_sel = isset(sel) && sel == idx
+                let is_alt = !is_sel && (idx & 1) == 1 && isset(alt_st)
+                let rstyle = is_sel
+                    ? this.style.patch(this.highlight_style)
+                    : (is_alt && isset(alt_st) ? this.style.patch(alt_st) : this.style)
+
+                if is_sel || is_alt {
+                    buf.fill(Rect.new(inner.x, y, inner.width, 1), " ", rstyle)
+                }
+                if is_sel && sym_w > 0 && sym_w < inner.width {
+                    buf.set_string_clipped(inner.x, y, sym_w, this.highlight_symbol, rstyle)
+                }
+
+                let row_cells = this.rows[idx]
+                let c: uint = 0
+                while c < col_rects.length && c < row_cells.length {
+                    let cr = col_rects[c]
+                    let ctext = row_cells[c]
+                    let align = this.alignment_for(c)
+                    let cx = aligned_x(cr.x, cr.width, string_width(ctext), align)
+                    buf.set_string_clipped(cx, y, cr.width, ctext, rstyle)
+                    c++
+                }
+                r++
+            }
+        }
+
+        if has_footer {
+            let fstyle = this.style.patch(this.footer_style)
+            buf.fill(Rect.new(inner.x, footer_y, inner.width, 1), " ", fstyle)
             let c: uint = 0
-            while c < col_rects.length && c < row_cells.length {
+            while c < col_rects.length && c < this.footer.length {
                 let cr = col_rects[c]
-                let ctext = row_cells[c]
+                let ftext = this.footer[c]
                 let align = this.alignment_for(c)
-                let cx = aligned_x(cr.x, cr.width, string_width(ctext), align)
-                buf.set_string_clipped(cx, y, cr.width, ctext, rstyle)
+                let fx = aligned_x(cr.x, cr.width, string_width(ftext), align)
+                buf.set_string_clipped(fx, footer_y, cr.width, ftext, fstyle)
                 c++
             }
-            r++
         }
     }
 }
@@ -1326,13 +1373,17 @@ fn fractional_block(eighths: uint) String {
 }
 
 /// Editable single-line UTF-8 text input widget with cursor navigation, word navigation,
-/// horizontal scrolling, optional password masking, max length limit, placeholder text,
-/// and built-in key and paste handlers.
+/// selection, kill/yank (`Ctrl+U/K/W/Y`), horizontal scrolling, optional password masking,
+/// max length limit, placeholder text, validation error state, and built-in key/paste handlers.
 + class TextInput is Widget {
     /// Current UTF-8 text content.
     + value: String ("")
     /// Cursor position in Unicode codepoints (`0 .. char_count`).
     + cursor: uint (0)
+    /// Optional selection anchor in Unicode codepoints; selection spans between `selection_anchor` and `cursor`.
+    + selection_anchor: ?uint (null)
+    /// Last killed text saved by `Ctrl+U`, `Ctrl+K`, or `Ctrl+W`, inserted on `Ctrl+Y`.
+    + kill_buffer: String ("")
     /// Horizontal viewport scroll offset in display columns.
     + scroll: uint (0)
     /// Placeholder text displayed when `value` is empty.
@@ -1341,14 +1392,20 @@ fn fractional_block(eighths: uint) String {
     + mask: ?String (null)
     /// Optional maximum length in Unicode codepoints (`0` means unlimited).
     + max_length: uint (0)
+    /// Optional validation error message (displayed on row 2 when height >= 2).
+    + error: ?String (null)
     /// Whether the input is focused and should display its cursor.
     + focused: bool (true)
     /// Base text style.
     + style: Style (.{})
     /// Style for `placeholder` text.
     + placeholder_style: Style (Style.default().with_dim())
+    /// Style applied to selected text range.
+    + selection_style: Style (Style.default().with_fg(Color.white()).with_bg(Color.blue()))
     /// Style applied to the cursor cell when `focused` is true.
     + cursor_style: Style (Style.default().with_reverse())
+    /// Style applied to validation error text.
+    + error_style: Style (Style.default().with_fg(Color.red()))
     /// Optional surrounding `Block`.
     + block: ?Block (null)
 
@@ -1368,25 +1425,108 @@ fn fractional_block(eighths: uint) String {
         }
         this.value = clamped
         this.cursor = count
+        this.selection_anchor = null
     }
 
-    /// Clears the text content and resets cursor and scroll to 0.
+    /// Clears the text content and resets cursor, selection, and scroll to 0.
     + fn clear() {
         this.value = ""
         this.cursor = 0
+        this.selection_anchor = null
         this.scroll = 0
     }
 
-    /// Handles a `KeyEvent` (typing, Backspace, Delete, Left/Right, Ctrl+Left/Ctrl+Right,
-    /// Alt+B/Alt+F, Home/End, Ctrl+A/E/U/K/W).
+    /// Selects the entire current input value.
+    + fn select_all() {
+        let count = count_codepoints(this.value)
+        if count == 0 {
+            this.selection_anchor = null
+            this.cursor = 0
+            return
+        }
+        this.selection_anchor = 0
+        this.cursor = count
+    }
+
+    /// Clears any active text selection without moving the cursor.
+    + fn clear_selection() {
+        this.selection_anchor = null
+    }
+
+    /// Returns whether a non-empty text selection is active.
+    + fn has_selection() bool {
+        let anchor = this.selection_anchor
+        return isset(anchor) && anchor != this.cursor
+    }
+
+    /// Returns the ordered `(start, end)` codepoint range of the active selection, or `null`.
+    + fn selection_range() ?(uint, uint) {
+        let anchor = this.selection_anchor
+        if !isset(anchor) || anchor == this.cursor : return null
+        let count = count_codepoints(this.value)
+        let a = anchor > count ? count : anchor
+        let b = this.cursor > count ? count : this.cursor
+        if a == b : return null
+        return a < b ? (a, b) : (b, a)
+    }
+
+    /// Returns the currently selected substring, or `""` if no selection is active.
+    + fn selected_text() String {
+        let range = this.selection_range()
+        if !isset(range) : return ""
+        let start_c, end_c = range
+        let start_b = byte_offset_for_char(this.value, start_c)
+        let end_b = byte_offset_for_char(this.value, end_c)
+        return this.value.range(start_b, end_b - start_b)
+    }
+
+    /// Deletes the active selection and positions the cursor at its start. Returns `true` if deleted.
+    + fn delete_selection() bool {
+        let range = this.selection_range()
+        if !isset(range) {
+            this.selection_anchor = null
+            return false
+        }
+        let start_c, end_c = range
+        let start_b = byte_offset_for_char(this.value, start_c)
+        let end_b = byte_offset_for_char(this.value, end_c)
+        this.value = this.value.range(0, start_b) + this.value.range(end_b, this.value.bytes - end_b)
+        this.cursor = start_c
+        this.selection_anchor = null
+        return true
+    }
+
+    /// Runs `validator` against the current value, stores any returned error in `this.error`,
+    /// and returns `true` when valid.
+    + fn validate(validator: local fn(local &[u8])(?String)) bool {
+        this.error = validator(this.value)
+        return !isset(this.error)
+    }
+
+    /// Returns whether no validation error is currently set.
+    + fn is_valid() bool {
+        return !isset(this.error)
+    }
+
+    fn update_selection_for_move(extend: bool) {
+        if extend {
+            if !isset(this.selection_anchor) : this.selection_anchor = this.cursor
+        } else {
+            this.selection_anchor = null
+        }
+    }
+
+    /// Handles a `KeyEvent` (typing, selection with Shift+navigation, Backspace, Delete, Left/Right,
+    /// Ctrl+Left/Ctrl+Right, Alt+B/Alt+F, Home/End, Ctrl+A/E/U/K/W/Y).
     ///
     /// Returns `true` if the event was handled.
     + fn handle_key(ev: KeyEvent) bool {
         let count = count_codepoints(this.value)
         if this.cursor > count : this.cursor = count
 
-        // Word navigation: Ctrl+Left / Alt+B and Ctrl+Right / Alt+F
+        // Word navigation: Ctrl+Left / Alt+B and Ctrl+Right / Alt+F (Shift extends selection)
         if (ev.key == .left && ev.modifiers.ctrl) || (ev.key == .char && ev.modifiers.alt && !ev.modifiers.ctrl && (ev.codepoint == 'b' || ev.codepoint == 'B')) {
+            this.update_selection_for_move(ev.modifiers.shift)
             if this.cursor > 0 {
                 let target, _ = prev_word_boundary(this.value, this.cursor)
                 this.cursor = target
@@ -1394,6 +1534,7 @@ fn fractional_block(eighths: uint) String {
             return true
         }
         if (ev.key == .right && ev.modifiers.ctrl) || (ev.key == .char && ev.modifiers.alt && !ev.modifiers.ctrl && (ev.codepoint == 'f' || ev.codepoint == 'F')) {
+            this.update_selection_for_move(ev.modifiers.shift)
             if this.cursor < count {
                 this.cursor = next_word_boundary(this.value, this.cursor, count)
             }
@@ -1401,22 +1542,27 @@ fn fractional_block(eighths: uint) String {
         }
 
         if ev.key == .left {
+            this.update_selection_for_move(ev.modifiers.shift)
             if this.cursor > 0 : this.cursor--
             return true
         }
         if ev.key == .right {
+            this.update_selection_for_move(ev.modifiers.shift)
             if this.cursor < count : this.cursor++
             return true
         }
         if ev.key == .home || ev.is_ctrl('a') {
+            this.update_selection_for_move(ev.key == .home && ev.modifiers.shift)
             this.cursor = 0
             return true
         }
         if ev.key == .end || ev.is_ctrl('e') {
+            this.update_selection_for_move(ev.key == .end && ev.modifiers.shift)
             this.cursor = count
             return true
         }
         if ev.key == .backspace {
+            if this.delete_selection() : return true
             if this.cursor > 0 {
                 let start_b = byte_offset_for_char(this.value, this.cursor - 1)
                 let end_b = byte_offset_for_char(this.value, this.cursor)
@@ -1426,6 +1572,7 @@ fn fractional_block(eighths: uint) String {
             return true
         }
         if ev.key == .delete {
+            if this.delete_selection() : return true
             if this.cursor < count {
                 let start_b = byte_offset_for_char(this.value, this.cursor)
                 let end_b = byte_offset_for_char(this.value, this.cursor + 1)
@@ -1434,31 +1581,46 @@ fn fractional_block(eighths: uint) String {
             return true
         }
         if ev.is_ctrl('u') {
+            this.selection_anchor = null
             let cut = byte_offset_for_char(this.value, this.cursor)
+            if cut > 0 : this.kill_buffer = this.value.range(0, cut)
             this.value = this.value.range(cut, this.value.bytes - cut)
             this.cursor = 0
             return true
         }
         if ev.is_ctrl('k') {
+            this.selection_anchor = null
             let cut = byte_offset_for_char(this.value, this.cursor)
+            if cut < this.value.bytes : this.kill_buffer = this.value.range(cut, this.value.bytes - cut)
             this.value = this.value.range(0, cut)
             return true
         }
         if ev.is_ctrl('w') {
+            this.selection_anchor = null
             if this.cursor > 0 {
                 // O(n) backward UTF-8 word scan
                 let target, start_b = prev_word_boundary(this.value, this.cursor)
                 let end_b = byte_offset_for_char(this.value, this.cursor)
+                this.kill_buffer = this.value.range(start_b, end_b - start_b)
                 this.value = this.value.range(0, start_b) + this.value.range(end_b, this.value.bytes - end_b)
                 this.cursor = target
             }
             return true
         }
+        if ev.is_ctrl('y') {
+            if this.kill_buffer.bytes > 0 {
+                this.delete_selection()
+                this.insert_clean_text(this.kill_buffer)
+            }
+            return true
+        }
         if ev.key == .char && !ev.modifiers.ctrl && !ev.modifiers.alt && ev.text.bytes > 0 {
+            this.delete_selection()
+            let cur_count = count_codepoints(this.value)
             let add_count = count_codepoints(ev.text)
             if this.max_length > 0 {
-                if count >= this.max_length : return true
-                let room = this.max_length - count
+                if cur_count >= this.max_length : return true
+                let room = this.max_length - cur_count
                 if add_count > room : return true
             }
             let pos_b = byte_offset_for_char(this.value, this.cursor)
@@ -1469,8 +1631,28 @@ fn fractional_block(eighths: uint) String {
         return false
     }
 
-    /// Inserts pasted text at the cursor, collapsing CRLF/CR/LF/TAB into single spaces,
-    /// stripping other control characters (including ESC), and respecting `max_length`.
+    fn insert_clean_text(text: String) {
+        if text.bytes == 0 : return
+        let inserted = text
+        let count = count_codepoints(this.value)
+        if this.cursor > count : this.cursor = count
+        let add_count = count_codepoints(inserted)
+        if this.max_length > 0 {
+            if count >= this.max_length : return
+            let room = this.max_length - count
+            if add_count > room {
+                let cut_b = byte_offset_for_char(inserted, room)
+                inserted = inserted.range(0, cut_b)
+                add_count = room
+            }
+        }
+        let pos_b = byte_offset_for_char(this.value, this.cursor)
+        this.value = this.value.range(0, pos_b) + inserted + this.value.range(pos_b, this.value.bytes - pos_b)
+        this.cursor += add_count
+    }
+
+    /// Inserts pasted text at the cursor (replacing any active selection), collapsing
+    /// CRLF/CR/LF/TAB into single spaces, stripping control characters, and respecting `max_length`.
     + fn handle_paste(ev: PasteEvent) {
         if ev.text.bytes == 0 : return
         let clean = ByteBuffer.new(ev.text.bytes)
@@ -1498,23 +1680,8 @@ fn fractional_block(eighths: uint) String {
             if enc > 0 : clean.write(tmp.view(0, enc))
         }
         if clean.length == 0 : return
-
-        let inserted = clean.into_string()
-        let count = count_codepoints(this.value)
-        if this.cursor > count : this.cursor = count
-        let add_count = count_codepoints(inserted)
-        if this.max_length > 0 {
-            if count >= this.max_length : return
-            let room = this.max_length - count
-            if add_count > room {
-                let cut_b = byte_offset_for_char(inserted, room)
-                inserted = inserted.range(0, cut_b)
-                add_count = room
-            }
-        }
-        let pos_b = byte_offset_for_char(this.value, this.cursor)
-        this.value = this.value.range(0, pos_b) + inserted + this.value.range(pos_b, this.value.bytes - pos_b)
-        this.cursor += add_count
+        this.delete_selection()
+        this.insert_clean_text(clean.into_string())
     }
 
     /// Returns the screen coordinates `(x, y)` of the input cursor within `area`, suitable for
@@ -1573,6 +1740,18 @@ fn fractional_block(eighths: uint) String {
             this.scroll = cursor_col + cur_cw - inner.width
         }
 
+        let sel_range = this.selection_range()
+        let sel_start: uint = 0
+        let sel_end: uint = 0
+        let has_sel = false
+        if isset(sel_range) {
+            let s, e = sel_range
+            sel_start = s
+            sel_end = e
+            has_sel = true
+        }
+        let sel_style = this.style.patch(this.selection_style)
+
         let y = inner.y
         if this.value.bytes == 0 && this.placeholder.bytes > 0 {
             let pstyle = this.style.patch(this.placeholder_style)
@@ -1585,48 +1764,56 @@ fn fractional_block(eighths: uint) String {
                 let col: uint = 0
                 let i: uint = 0
                 while i < count {
+                    let st = (has_sel && i >= sel_start && i < sel_end) ? sel_style : this.style
                     if col + mw <= this.scroll {
                         col += mw
                         i++
                         continue
                     }
                     if col < this.scroll {
-                        buf.set_cell(inner.x, y, " ", this.style)
+                        buf.set_cell(inner.x, y, " ", st)
                         col += mw
                         i++
                         continue
                     }
                     let screen_col = col - this.scroll
                     if screen_col + mw > inner.width : break
-                    buf.set_cell(inner.x + screen_col, y, mask_sym, this.style)
+                    buf.set_cell(inner.x + screen_col, y, mask_sym, st)
                     col += mw
                     i++
                 }
             } else {
                 let col: uint = 0
                 let pos: uint = 0
+                let cp_idx: uint = 0
                 let len = this.value.bytes
                 while pos < len {
                     let cp, n = utf8_decode_bytes(this.value, pos)
                     if n == 0 : break
                     if is_unsafe_control(cp) {
                         pos += n
+                        cp_idx++
                         continue
                     }
                     let cw = char_width(cp)
                     if cw == 0 {
                         pos += n
+                        cp_idx++
                         continue
                     }
+                    let start_cp_idx = cp_idx
                     // Attach trailing combining marks to this grapheme cell
                     let next_pos = pos + n
+                    cp_idx++
                     while next_pos < len {
                         let ncp, nn = utf8_decode_bytes(this.value, next_pos)
                         if nn == 0 : break
                         if char_width(ncp) != 0 || is_unsafe_control(ncp) : break
                         next_pos += nn
+                        cp_idx++
                     }
 
+                    let st = (has_sel && start_cp_idx >= sel_start && start_cp_idx < sel_end) ? sel_style : this.style
                     if col + cw <= this.scroll {
                         col += cw
                         pos = next_pos
@@ -1634,7 +1821,7 @@ fn fractional_block(eighths: uint) String {
                     }
                     if col < this.scroll {
                         // Wide char straddling left scroll edge: emit spacer cell so alignment holds
-                        buf.set_cell(inner.x, y, " ", this.style)
+                        buf.set_cell(inner.x, y, " ", st)
                         col += cw
                         pos = next_pos
                         continue
@@ -1644,11 +1831,16 @@ fn fractional_block(eighths: uint) String {
                     let sym = (next_pos == pos + 1 && this.value[pos] >= 0x20 && this.value[pos] < 0x7f)
                         ? ascii_char_string(this.value[pos])
                         : this.value.range(pos, next_pos - pos)
-                    buf.set_cell(inner.x + screen_col, y, sym, this.style)
+                    buf.set_cell(inner.x + screen_col, y, sym, st)
                     col += cw
                     pos = next_pos
                 }
             }
+        }
+
+        let err = this.error
+        if isset(err) && err.bytes > 0 && inner.height >= 2 {
+            buf.set_string_clipped(inner.x, inner.y + 1, inner.width, err, this.style.patch(this.error_style))
         }
 
         if this.focused {

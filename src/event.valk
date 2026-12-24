@@ -69,6 +69,8 @@
     + alt: bool (false)
     /// Shift modifier.
     + shift: bool (false)
+    /// Super / Command / Windows modifier.
+    + super_key: bool (false)
 
     /// Returns empty modifiers (all false).
     + static fn none() Modifiers {
@@ -77,12 +79,13 @@
 
     /// Returns whether no modifier keys are held.
     + fn is_empty() bool {
-        return !this.ctrl && !this.alt && !this.shift
+        return !this.ctrl && !this.alt && !this.shift && !this.super_key
     }
 
     /// Returns whether two modifier sets are equal.
     + fn equals(other: Modifiers) bool $eq {
-        return this.ctrl == other.ctrl && this.alt == other.alt && this.shift == other.shift
+        return this.ctrl == other.ctrl && this.alt == other.alt
+            && this.shift == other.shift && this.super_key == other.super_key
     }
 }
 
@@ -124,6 +127,16 @@
     /// Returns whether this is a Ctrl+character press matching `ch` (e.g. `'c'`).
     + fn is_ctrl(ch: u8) bool {
         return this.key == .char && this.modifiers.ctrl && this.codepoint == ch.to(u32)
+    }
+
+    /// Returns whether this is an Alt+character press matching `ch` without Ctrl.
+    + fn is_alt(ch: u8) bool {
+        return this.key == .char && this.modifiers.alt && !this.modifiers.ctrl && this.codepoint == ch.to(u32)
+    }
+
+    /// Returns whether this event matches logical key `k` with no modifiers.
+    + fn is_key(k: Key) bool {
+        return this.key == k && this.modifiers.is_empty()
     }
 }
 
@@ -189,8 +202,14 @@
     + elapsed_ms: uint (0)
 }
 
+/// Emitted when the terminal window gains (`ESC[I`) or loses (`ESC[O`) focus (DEC mode 1004).
++ class FocusEvent {
+    /// `true` when focus was gained, `false` when focus was lost.
+    + focused: bool
+}
+
 /// A terminal input or lifecycle event.
-+ union Event: KeyEvent | MouseEvent | ResizeEvent | PasteEvent | TickEvent {
++ union Event: KeyEvent | MouseEvent | ResizeEvent | PasteEvent | TickEvent | FocusEvent {
     /// Returns the underlying `KeyEvent`, or `null` if this is another event kind.
     + fn as_key() ?KeyEvent {
         return match this : ?KeyEvent {
@@ -219,6 +238,14 @@
     + fn as_paste() ?PasteEvent {
         return match this : ?PasteEvent {
             PasteEvent as e => e
+            default => null
+        }
+    }
+
+    /// Returns the underlying `FocusEvent`, or `null` if this is another event kind.
+    + fn as_focus() ?FocusEvent {
+        return match this : ?FocusEvent {
+            FocusEvent as e => e
             default => null
         }
     }
@@ -577,6 +604,14 @@
     // Decodes a complete CSI sequence directly from a zero-copy byte slice without allocating a String.
     // Note: caller clears `this.buf` immediately after this returns!
     fn decode_csi_bytes(params: local &[u8], final_byte: u8) (?Event, bool) {
+        // Terminal focus gained/lost (DEC mode 1004): ESC[I / ESC[O
+        if params.length == 0 && final_byte == 'I' {
+            return (FocusEvent { focused: true }, false)
+        }
+        if params.length == 0 && final_byte == 'O' {
+            return (FocusEvent { focused: false }, false)
+        }
+
         // Bracketed paste start: ESC[200~
         if final_byte == '~' && params.length == 3 && params[0] == '2' && params[1] == '0' && params[2] == '0' {
             this.in_paste = true
@@ -823,6 +858,7 @@ fn decode_csi_modifiers(param: uint) Modifiers {
         shift: (bits & 1) != 0
         alt: (bits & 2) != 0
         ctrl: (bits & 4) != 0
+        super_key: (bits & 8) != 0
     }
 }
 
@@ -900,10 +936,23 @@ fn decode_kitty_key_bytes(params: local &[u8]) (?Event, bool) {
 
     let mods = count >= 2 ? decode_csi_modifiers(mod_param) : Modifiers.none()
 
-    if cp == 13 : return (KeyEvent.code(.enter, mods), false)
-    if cp == 9 : return (KeyEvent.code(.tab, mods), false)
+    if cp == 13 || cp == 57414 : return (KeyEvent.code(.enter, mods), false)
+    if cp == 9 {
+        if mods.shift : return (KeyEvent.code(.backtab, mods), false)
+        return (KeyEvent.code(.tab, mods), false)
+    }
     if cp == 27 : return (KeyEvent.code(.esc, mods), false)
     if cp == 127 || cp == 8 : return (KeyEvent.code(.backspace, mods), false)
+    if cp == 57417 : return (KeyEvent.code(.left, mods), false)
+    if cp == 57418 : return (KeyEvent.code(.right, mods), false)
+    if cp == 57419 : return (KeyEvent.code(.up, mods), false)
+    if cp == 57420 : return (KeyEvent.code(.down, mods), false)
+    if cp == 57421 : return (KeyEvent.code(.page_up, mods), false)
+    if cp == 57422 : return (KeyEvent.code(.page_down, mods), false)
+    if cp == 57423 : return (KeyEvent.code(.home, mods), false)
+    if cp == 57424 : return (KeyEvent.code(.end, mods), false)
+    if cp == 57425 : return (KeyEvent.code(.insert, mods), false)
+    if cp == 57426 : return (KeyEvent.code(.delete, mods), false)
 
     if cp == 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
         return (KeyEvent.code(.unknown, mods), false)

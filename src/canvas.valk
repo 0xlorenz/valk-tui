@@ -1,0 +1,869 @@
+
+/// Sub-cell marker rendering style for `Canvas` and `Chart`.
++ enum Marker {
+    /// 2x4 Unicode Braille dot matrix (`U+2800..U+28FF`) for highest sub-cell resolution.
+    braille
+    /// 1x2 Unicode half-block pixels (`▀`, `▄`, `█`) supporting independent top/bottom colors.
+    half_block
+    /// Single dot per terminal cell (`•`).
+    dot
+    /// Full block per terminal cell (`█`).
+    block
+}
+
+/// 2D floating-point coordinate used by `Canvas`, `Dataset`, and `Chart`.
++ struct Point {
+    /// Horizontal world coordinate.
+    + x: f64 (0.0)
+    /// Vertical world coordinate.
+    + y: f64 (0.0)
+
+    /// Creates a `Point` at `(x, y)`.
+    + static fn new(x: f64, y: f64) Point {
+        return Point { x: x, y: y }
+    }
+}
+
+// Standard Unicode Braille dot bitmask indexed by `(py % 4) * 2 + (px % 2)`
+@shared BRAILLE_BITS: [u8 x 8] (.{
+    0x01, 0x08,
+    0x02, 0x10,
+    0x04, 0x20,
+    0x40, 0x80
+})
+
+/// Reusable 2x4-per-cell Unicode Braille pixel grid for high-resolution terminal graphics.
++ class BrailleGrid {
+    /// Width in terminal cells.
+    + width: uint (0)
+    /// Height in terminal cells.
+    + height: uint (0)
+    dots: Array[u8] (.{})
+    colors: Array[Color] (.{})
+
+    /// Creates a blank `BrailleGrid` covering `width` x `height` terminal cells
+    /// (`width * 2` x `height * 4` pixels).
+    + static fn new(width: uint, height: uint) BrailleGrid {
+        let g = BrailleGrid {}
+        g.resize(width, height)
+        return g
+    }
+
+    /// Width in Braille sub-pixels (`width * 2`).
+    + get pixel_width: uint {
+        return sat_mul(this.width, 2)
+    }
+
+    /// Height in Braille sub-pixels (`height * 4`).
+    + get pixel_height: uint {
+        return sat_mul(this.height, 4)
+    }
+
+    /// Resizes the grid to `width` x `height` cells and clears all pixels.
+    + fn resize(width: uint, height: uint) {
+        let w, h, total = clamp_buffer_dims(width, height)
+        this.width = w
+        this.height = h
+        this.dots = Array[u8].new(total)
+        this.colors = Array[Color].new(total)
+        let i: uint = 0
+        while i < total {
+            this.dots.append(0)
+            this.colors.append(Color.reset())
+            i++
+        }
+    }
+
+    /// Clears every dot and color in the grid without reallocating.
+    + fn clear() {
+        let i: uint = 0
+        let len = this.dots.length
+        while i < len {
+            this.dots[i] = 0
+            this.colors[i] = Color.reset()
+            i++
+        }
+    }
+
+    /// Sets the Braille sub-pixel at `(px, py)` (0-based from top-left) with `color`.
+    + fn set(px: uint, py: uint, color: Color (.{})) {
+        if px >= this.pixel_width || py >= this.pixel_height : return
+        let cx = px / 2
+        let cy = py / 4
+        let idx = cy * this.width + cx
+        let bit = BRAILLE_BITS[(py & 3) * 2 + (px & 1)]
+        this.dots[idx] = this.dots[idx] | bit
+        if !color.is_reset() : this.colors[idx] = color
+    }
+
+    /// Clears the Braille sub-pixel at `(px, py)`.
+    + fn unset(px: uint, py: uint) {
+        if px >= this.pixel_width || py >= this.pixel_height : return
+        let cx = px / 2
+        let cy = py / 4
+        let idx = cy * this.width + cx
+        let bit = BRAILLE_BITS[(py & 3) * 2 + (px & 1)]
+        this.dots[idx] = this.dots[idx] & ~bit
+    }
+
+    /// Draws an integer Bresenham line from `(x0, y0)` to `(x1, y1)` in pixel coordinates.
+    + fn draw_line(x0: int, y0: int, x1: int, y1: int, color: Color (.{})) {
+        let dx = x1 >= x0 ? x1 - x0 : x0 - x1
+        let dy = y1 >= y0 ? y1 - y0 : y0 - y1
+        let sx: int = x0 < x1 ? 1 : -1
+        let sy: int = y0 < y1 ? 1 : -1
+        let err = dx - dy
+        let x = x0
+        let y = y0
+        let pw = this.pixel_width.to(int)
+        let ph = this.pixel_height.to(int)
+        let steps: uint = 0
+        let max_steps = sat_add(sat_mul(this.pixel_width, 2), sat_mul(this.pixel_height, 2)) + 4
+        while steps <= max_steps {
+            if x >= 0 && y >= 0 && x < pw && y < ph {
+                this.set(x.to(uint), y.to(uint), color)
+            }
+            if x == x1 && y == y1 : break
+            let e2 = err * 2
+            if e2 > -dy {
+                err -= dy
+                x += sx
+            }
+            if e2 < dx {
+                err += dx
+                y += sy
+            }
+            steps++
+        }
+    }
+
+    /// Draws a rectangle outline in pixel coordinates.
+    + fn draw_rect(x: int, y: int, w: int, h: int, color: Color (.{})) {
+        if w <= 0 || h <= 0 : return
+        let x2 = x + w - 1
+        let y2 = y + h - 1
+        this.draw_line(x, y, x2, y, color)
+        this.draw_line(x, y2, x2, y2, color)
+        this.draw_line(x, y, x, y2, color)
+        this.draw_line(x2, y, x2, y2, color)
+    }
+
+    /// Draws a circle outline centered at `(cx, cy)` with pixel `radius` using the midpoint algorithm.
+    + fn draw_circle(cx: int, cy: int, radius: int, color: Color (.{})) {
+        if radius <= 0 {
+            if cx >= 0 && cy >= 0 : this.set(cx.to(uint), cy.to(uint), color)
+            return
+        }
+        let x = radius
+        let y: int = 0
+        let err = 1 - radius
+        let pw = this.pixel_width.to(int)
+        let ph = this.pixel_height.to(int)
+        while x >= y {
+            plot_if_in_bounds(this, cx + x, cy + y, pw, ph, color)
+            plot_if_in_bounds(this, cx + y, cy + x, pw, ph, color)
+            plot_if_in_bounds(this, cx - y, cy + x, pw, ph, color)
+            plot_if_in_bounds(this, cx - x, cy + y, pw, ph, color)
+            plot_if_in_bounds(this, cx - x, cy - y, pw, ph, color)
+            plot_if_in_bounds(this, cx - y, cy - x, pw, ph, color)
+            plot_if_in_bounds(this, cx + y, cy - x, pw, ph, color)
+            plot_if_in_bounds(this, cx + x, cy - y, pw, ph, color)
+            y++
+            if err < 0 {
+                err += 2 * y + 1
+            } else {
+                x--
+                err += 2 * (y - x + 1)
+            }
+        }
+    }
+
+    /// Flushes all non-empty Braille cells into `buf` starting at `(area.x, area.y)`.
+    + fn render(area: Rect, buf: Buffer, base_style: Style (.{})) {
+        let clip = buf.area.intersection(area)
+        if clip.is_empty() : return
+        let y: uint = 0
+        while y < this.height && area.y + y < clip.bottom() {
+            let x: uint = 0
+            while x < this.width && area.x + x < clip.right() {
+                let idx = y * this.width + x
+                let mask = this.dots[idx]
+                if mask != 0 {
+                    let st = base_style
+                    if !this.colors[idx].is_reset() {
+                        st = base_style.with_fg(this.colors[idx])
+                    }
+                    buf.set_cell(area.x + x, area.y + y, braille_char(mask), st)
+                }
+                x++
+            }
+            y++
+        }
+    }
+}
+
+fn plot_if_in_bounds(g: BrailleGrid, x: int, y: int, pw: int, ph: int, color: Color) {
+    if x >= 0 && y >= 0 && x < pw && y < ph {
+        g.set(x.to(uint), y.to(uint), color)
+    }
+}
+
+fn braille_char(mask: u8) String {
+    let cp: u32 = 0x2800 + mask.to(u32)
+    return utf8_encode(cp)
+}
+
+struct CanvasLabel {
+    x: f64
+    y: f64
+    text: String
+    style: Style
+}
+
+struct CanvasLineShape {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+    color: Color
+}
+
+struct CanvasPointShape {
+    x: f64
+    y: f64
+    color: Color
+}
+
+/// Immediate-mode drawing surface passed to `Canvas.paint_with()` using world coordinates
+/// (`x_min..x_max`, `y_min..y_max`, with `y` increasing upward).
++ class CanvasContext {
+    /// Width in terminal cells.
+    + width: uint
+    /// Height in terminal cells.
+    + height: uint
+    /// World X-axis minimum.
+    + x_min: f64
+    /// World X-axis maximum.
+    + x_max: f64
+    /// World Y-axis minimum.
+    + y_min: f64
+    /// World Y-axis maximum.
+    + y_max: f64
+    /// Active marker rendering mode.
+    + marker: Marker (.braille)
+    braille: BrailleGrid
+    // Half-block storage: 2 vertical pixels per cell (top=even py, bottom=odd py)
+    hb_top: Array[Color] (.{})
+    hb_bot: Array[Color] (.{})
+    hb_top_set: Array[bool] (.{})
+    hb_bot_set: Array[bool] (.{})
+    // Dot/Block storage: 1 pixel per cell
+    cell_set: Array[bool] (.{})
+    cell_colors: Array[Color] (.{})
+    labels: Array[CanvasLabel] (.{})
+
+    static fn new(
+        width: uint,
+        height: uint,
+        x_min: f64,
+        x_max: f64,
+        y_min: f64,
+        y_max: f64,
+        marker: Marker
+    ) CanvasContext {
+        let total = sat_mul(width, height)
+        let ctx = CanvasContext {
+            width: width
+            height: height
+            x_min: x_min
+            x_max: x_max
+            y_min: y_min
+            y_max: y_max
+            marker: marker
+            braille: marker == .braille ? BrailleGrid.new(width, height) : BrailleGrid.new(0, 0)
+        }
+        if marker == .half_block {
+            ctx.hb_top = Array[Color].new(total)
+            ctx.hb_bot = Array[Color].new(total)
+            ctx.hb_top_set = Array[bool].new(total)
+            ctx.hb_bot_set = Array[bool].new(total)
+            let i: uint = 0
+            while i < total {
+                ctx.hb_top.append(Color.reset())
+                ctx.hb_bot.append(Color.reset())
+                ctx.hb_top_set.append(false)
+                ctx.hb_bot_set.append(false)
+                i++
+            }
+        } else if marker == .dot || marker == .block {
+            ctx.cell_set = Array[bool].new(total)
+            ctx.cell_colors = Array[Color].new(total)
+            let i: uint = 0
+            while i < total {
+                ctx.cell_set.append(false)
+                ctx.cell_colors.append(Color.reset())
+                i++
+            }
+        }
+        return ctx
+    }
+
+    fn px_width() uint {
+        if this.marker == .braille : return sat_mul(this.width, 2)
+        return this.width
+    }
+
+    fn px_height() uint {
+        if this.marker == .braille : return sat_mul(this.height, 4)
+        if this.marker == .half_block : return sat_mul(this.height, 2)
+        return this.height
+    }
+
+    fn world_to_pixel(wx: f64, wy: f64) (int, int, bool) {
+        let pw = this.px_width()
+        let ph = this.px_height()
+        if pw == 0 || ph == 0 : return (0, 0, false)
+        let dx = this.x_max - this.x_min
+        let dy = this.y_max - this.y_min
+        if dx == 0.0 || dy == 0.0 : return (0, 0, false)
+        let nx = (wx - this.x_min) / dx
+        let ny = (this.y_max - wy) / dy
+        let px = (nx * (pw - 1).to(f64) + 0.5).to(int)
+        let py = (ny * (ph - 1).to(f64) + 0.5).to(int)
+        return (px, py, true)
+    }
+
+    fn set_pixel(px: int, py: int, color: Color) {
+        let pw = this.px_width().to(int)
+        let ph = this.px_height().to(int)
+        if px < 0 || py < 0 || px >= pw || py >= ph : return
+        let ux = px.to(uint)
+        let uy = py.to(uint)
+        if this.marker == .braille {
+            this.braille.set(ux, uy, color)
+        } else if this.marker == .half_block {
+            let idx = (uy / 2) * this.width + ux
+            if (uy & 1) == 0 {
+                this.hb_top_set[idx] = true
+                this.hb_top[idx] = color
+            } else {
+                this.hb_bot_set[idx] = true
+                this.hb_bot[idx] = color
+            }
+        } else {
+            let idx = uy * this.width + ux
+            this.cell_set[idx] = true
+            this.cell_colors[idx] = color
+        }
+    }
+
+    fn draw_pixel_line(x0: int, y0: int, x1: int, y1: int, color: Color) {
+        if this.marker == .braille {
+            this.braille.draw_line(x0, y0, x1, y1, color)
+            return
+        }
+        let dx = x1 >= x0 ? x1 - x0 : x0 - x1
+        let dy = y1 >= y0 ? y1 - y0 : y0 - y1
+        let sx: int = x0 < x1 ? 1 : -1
+        let sy: int = y0 < y1 ? 1 : -1
+        let err = dx - dy
+        let x = x0
+        let y = y0
+        let max_steps = sat_add(sat_mul(this.px_width(), 2), sat_mul(this.px_height(), 2)) + 4
+        let steps: uint = 0
+        while steps <= max_steps {
+            this.set_pixel(x, y, color)
+            if x == x1 && y == y1 : break
+            let e2 = err * 2
+            if e2 > -dy {
+                err -= dy
+                x += sx
+            }
+            if e2 < dx {
+                err += dx
+                y += sy
+            }
+            steps++
+        }
+    }
+
+    /// Plots a single point at world coordinates `(x, y)`.
+    + fn set_point(x: f64, y: f64, color: Color (.{})) {
+        let px, py, ok = this.world_to_pixel(x, y)
+        if ok : this.set_pixel(px, py, color)
+    }
+
+    /// Draws a line segment between world coordinates `(x0, y0)` and `(x1, y1)`.
+    + fn draw_line(x0: f64, y0: f64, x1: f64, y1: f64, color: Color (.{})) {
+        let px0, py0, ok0 = this.world_to_pixel(x0, y0)
+        let px1, py1, ok1 = this.world_to_pixel(x1, y1)
+        if ok0 && ok1 : this.draw_pixel_line(px0, py0, px1, py1, color)
+    }
+
+    /// Draws a rectangle outline in world coordinates with bottom-left `(x, y)` and size `(w, h)`.
+    + fn draw_rect(x: f64, y: f64, w: f64, h: f64, color: Color (.{})) {
+        this.draw_line(x, y, x + w, y, color)
+        this.draw_line(x, y + h, x + w, y + h, color)
+        this.draw_line(x, y, x, y + h, color)
+        this.draw_line(x + w, y, x + w, y + h, color)
+    }
+
+    /// Draws a circle outline centered at world `(cx, cy)` with world radius `r`.
+    + fn draw_circle(cx: f64, cy: f64, r: f64, color: Color (.{})) {
+        let px, py, ok = this.world_to_pixel(cx, cy)
+        if !ok : return
+        let rx_px, _, ok2 = this.world_to_pixel(cx + r, cy)
+        if !ok2 : return
+        let rad = rx_px >= px ? rx_px - px : px - rx_px
+        if this.marker == .braille {
+            this.braille.draw_circle(px, py, rad, color)
+            return
+        }
+        // Fallback midpoint circle for non-braille markers
+        let x = rad
+        let y: int = 0
+        let err = 1 - rad
+        while x >= y {
+            this.set_pixel(px + x, py + y, color)
+            this.set_pixel(px + y, py + x, color)
+            this.set_pixel(px - y, py + x, color)
+            this.set_pixel(px - x, py + y, color)
+            this.set_pixel(px - x, py - y, color)
+            this.set_pixel(px - y, py - x, color)
+            this.set_pixel(px + y, py - x, color)
+            this.set_pixel(px + x, py - y, color)
+            y++
+            if err < 0 {
+                err += 2 * y + 1
+            } else {
+                x--
+                err += 2 * (y - x + 1)
+            }
+        }
+    }
+
+    /// Queues a text label to be drawn on top of the canvas at world coordinates `(x, y)`.
+    + fn print_text(x: f64, y: f64, text: String, style: Style (.{})) {
+        this.labels.append(CanvasLabel { x: x, y: y, text: text, style: style })
+    }
+
+    fn flush(area: Rect, buf: Buffer, base_style: Style) {
+        if this.marker == .braille {
+            this.braille.render(area, buf, base_style)
+        } else if this.marker == .half_block {
+            let y: uint = 0
+            while y < this.height {
+                let x: uint = 0
+                while x < this.width {
+                    let idx = y * this.width + x
+                    let ts = this.hb_top_set[idx]
+                    let bs = this.hb_bot_set[idx]
+                    if ts && bs {
+                        let st = base_style
+                        if !this.hb_top[idx].is_reset() : st = st.with_fg(this.hb_top[idx])
+                        if !this.hb_bot[idx].is_reset() : st = st.with_bg(this.hb_bot[idx])
+                        buf.set_cell(area.x + x, area.y + y, "▀", st)
+                    } else if ts {
+                        let st = this.hb_top[idx].is_reset() ? base_style : base_style.with_fg(this.hb_top[idx])
+                        buf.set_cell(area.x + x, area.y + y, "▀", st)
+                    } else if bs {
+                        let st = this.hb_bot[idx].is_reset() ? base_style : base_style.with_fg(this.hb_bot[idx])
+                        buf.set_cell(area.x + x, area.y + y, "▄", st)
+                    }
+                    x++
+                }
+                y++
+            }
+        } else {
+            let sym = this.marker == .dot ? "•" : "█"
+            let y: uint = 0
+            while y < this.height {
+                let x: uint = 0
+                while x < this.width {
+                    let idx = y * this.width + x
+                    if this.cell_set[idx] {
+                        let st = this.cell_colors[idx].is_reset()
+                            ? base_style
+                            : base_style.with_fg(this.cell_colors[idx])
+                        buf.set_cell(area.x + x, area.y + y, sym, st)
+                    }
+                    x++
+                }
+                y++
+            }
+        }
+
+        // Render text labels on top
+        let dx = this.x_max - this.x_min
+        let dy = this.y_max - this.y_min
+        if dx != 0.0 && dy != 0.0 && this.width > 0 && this.height > 0 {
+            each this.labels as lbl {
+                let nx = (lbl.x - this.x_min) / dx
+                let ny = (this.y_max - lbl.y) / dy
+                if nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0 : continue
+                let cx = (nx * (this.width - 1).to(f64) + 0.5).to(uint)
+                let cy = (ny * (this.height - 1).to(f64) + 0.5).to(uint)
+                if cx < this.width && cy < this.height {
+                    buf.set_string_clipped(
+                        area.x + cx,
+                        area.y + cy,
+                        this.width - cx,
+                        lbl.text,
+                        base_style.patch(lbl.style)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// 2D vector drawing canvas widget supporting Braille, half-block, dot, and block markers.
+///
+/// Use either retained shapes (`add_line`, `add_point`, `add_label` + `render`) or immediate-mode
+/// painting via `paint_with(area, buf, fn(ctx) { ... })`.
++ class Canvas is Widget {
+    /// World X-axis minimum.
+    + x_min: f64 (0.0)
+    /// World X-axis maximum.
+    + x_max: f64 (100.0)
+    /// World Y-axis minimum.
+    + y_min: f64 (0.0)
+    /// World Y-axis maximum.
+    + y_max: f64 (100.0)
+    /// Sub-cell marker rendering style.
+    + marker: Marker (.braille)
+    /// Base style for the canvas background and default foreground.
+    + style: Style (.{})
+    /// Optional surrounding `Block`.
+    + block: ?Block (null)
+    lines: Array[CanvasLineShape] (.{})
+    points: Array[CanvasPointShape] (.{})
+    labels: Array[CanvasLabel] (.{})
+
+    /// Creates a `Canvas` with world bounds `[x_min, x_max]` x `[y_min, y_max]`.
+    + static fn new(x_min: f64, x_max: f64, y_min: f64, y_max: f64, marker: Marker (.braille)) Canvas {
+        return Canvas {
+            x_min: x_min
+            x_max: x_max
+            y_min: y_min
+            y_max: y_max
+            marker: marker
+        }
+    }
+
+    /// Appends a retained line segment and returns `this`.
+    + fn add_line(x0: f64, y0: f64, x1: f64, y1: f64, color: Color (.{})) Canvas {
+        this.lines.append(CanvasLineShape { x0: x0, y0: y0, x1: x1, y1: y1, color: color })
+        return this
+    }
+
+    /// Appends a retained point and returns `this`.
+    + fn add_point(x: f64, y: f64, color: Color (.{})) Canvas {
+        this.points.append(CanvasPointShape { x: x, y: y, color: color })
+        return this
+    }
+
+    /// Appends a retained text label and returns `this`.
+    + fn add_label(x: f64, y: f64, text: String, style: Style (.{})) Canvas {
+        this.labels.append(CanvasLabel { x: x, y: y, text: text, style: style })
+        return this
+    }
+
+    /// Clears all retained shapes and labels.
+    + fn clear() {
+        this.lines.clear()
+        this.points.clear()
+        this.labels.clear()
+    }
+
+    /// Renders this canvas into `buf` using an allocation-free `local fn` immediate-mode painter.
+    + fn paint_with(area: Rect, buf: Buffer, painter: local fn(CanvasContext)()) {
+        let inner = area
+        let blk = this.block
+        if isset(blk) {
+            blk.render(area, buf)
+            inner = blk.inner(area)
+        }
+        if inner.is_empty() : return
+        if !this.style.is_default() : buf.fill(inner, " ", this.style)
+
+        let ctx = CanvasContext.new(
+            inner.width, inner.height,
+            this.x_min, this.x_max,
+            this.y_min, this.y_max,
+            this.marker
+        )
+        painter(ctx)
+        ctx.flush(inner, buf, this.style)
+    }
+
+    /// Renders all retained shapes and labels into `buf`.
+    + fn render(area: Rect, buf: Buffer) {
+        this.paint_with(area, buf, fn(ctx: CanvasContext) {
+            each this.lines as ln {
+                ctx.draw_line(ln.x0, ln.y0, ln.x1, ln.y1, ln.color)
+            }
+            each this.points as pt {
+                ctx.set_point(pt.x, pt.y, pt.color)
+            }
+            each this.labels as lbl {
+                ctx.print_text(lbl.x, lbl.y, lbl.text, lbl.style)
+            }
+        })
+    }
+}
+
+/// Plot mode for a `Dataset` inside a `Chart`.
++ enum GraphType {
+    /// Connect consecutive points with line segments.
+    line
+    /// Plot individual data points without connecting lines.
+    scatter
+}
+
+/// A named data series rendered inside a `Chart`.
++ class Dataset {
+    /// Series name displayed in the chart legend.
+    + name: String ("")
+    /// Data points `(x, y)` in world coordinates.
+    + points: Array[Point] (.{})
+    /// Visual style (foreground color used for plotting and legend).
+    + style: Style (Style.default().with_fg(Color.cyan()))
+    /// Whether to draw connected lines or scatter points.
+    + graph_type: GraphType (.line)
+    /// Marker resolution for this dataset.
+    + marker: Marker (.braille)
+
+    /// Creates a `Dataset` with `name` and `points`.
+    + static fn new(name: String, points: Array[Point], style: Style (Style.default().with_fg(Color.cyan()))) Dataset {
+        return Dataset { name: name, points: points, style: style }
+    }
+}
+
+/// Axis configuration for `Chart` (`min >= max` triggers automatic data-bounds detection).
++ struct Axis {
+    /// Optional axis title.
+    + title: String ("")
+    /// Minimum axis value (auto-computed when `min >= max`).
+    + min: f64 (0.0)
+    /// Maximum axis value (auto-computed when `min >= max`).
+    + max: f64 (0.0)
+    /// Optional tick labels distributed evenly along the axis.
+    + labels: Array[String] (.{})
+    /// Axis line and label style.
+    + style: Style (Style.default().with_dim())
+}
+
+/// 2D line and scatter plot widget with axes, tick labels, auto-scaling, Braille plotting, and legend.
++ class Chart is Widget {
+    /// Data series to plot.
+    + datasets: Array[Dataset] (.{})
+    /// Horizontal X axis configuration.
+    + x_axis: Axis (.{})
+    /// Vertical Y axis configuration.
+    + y_axis: Axis (.{})
+    /// Whether to display a legend box when datasets have names.
+    + show_legend: bool (true)
+    /// Base style for the chart area.
+    + style: Style (.{})
+    /// Optional surrounding `Block`.
+    + block: ?Block (null)
+
+    /// Creates a `Chart` from `datasets`.
+    + static fn new(datasets: Array[Dataset]) Chart {
+        return Chart { datasets: datasets }
+    }
+
+    fn resolve_bounds() (f64, f64, f64, f64) {
+        let xmin = this.x_axis.min
+        let xmax = this.x_axis.max
+        let ymin = this.y_axis.min
+        let ymax = this.y_axis.max
+        let auto_x = xmin >= xmax
+        let auto_y = ymin >= ymax
+
+        if auto_x || auto_y {
+            let has_pt = false
+            let dxmin: f64 = 0.0
+            let dxmax: f64 = 0.0
+            let dymin: f64 = 0.0
+            let dymax: f64 = 0.0
+            each this.datasets as ds {
+                each ds.points as pt {
+                    if !has_pt {
+                        dxmin = pt.x
+                        dxmax = pt.x
+                        dymin = pt.y
+                        dymax = pt.y
+                        has_pt = true
+                    } else {
+                        if pt.x < dxmin : dxmin = pt.x
+                        if pt.x > dxmax : dxmax = pt.x
+                        if pt.y < dymin : dymin = pt.y
+                        if pt.y > dymax : dymax = pt.y
+                    }
+                }
+            }
+            if has_pt {
+                if auto_x {
+                    xmin = dxmin
+                    xmax = dxmax > dxmin ? dxmax : dxmin + 1.0
+                }
+                if auto_y {
+                    ymin = dymin
+                    ymax = dymax > dymin ? dymax : dymin + 1.0
+                }
+            } else {
+                if auto_x { xmin = 0.0 xmax = 1.0 }
+                if auto_y { ymin = 0.0 ymax = 1.0 }
+            }
+        }
+        return (xmin, xmax, ymin, ymax)
+    }
+
+    /// Renders the chart axes, datasets, labels, and optional legend into `buf`.
+    + fn render(area: Rect, buf: Buffer) {
+        let inner = area
+        let blk = this.block
+        if isset(blk) {
+            blk.render(area, buf)
+            inner = blk.inner(area)
+        }
+        if inner.width < 3 || inner.height < 3 : return
+
+        if !this.style.is_default() : buf.fill(inner, " ", this.style)
+
+        // Compute left margin for Y-axis labels
+        let y_label_w: uint = 0
+        each this.y_axis.labels as lbl {
+            let w = string_width(lbl)
+            if w > y_label_w : y_label_w = w
+        }
+        if y_label_w > 0 : y_label_w++
+        if y_label_w + 3 >= inner.width : y_label_w = 0
+
+        let has_x_labels = this.x_axis.labels.length > 0 || this.x_axis.title.bytes > 0
+        let bottom_h: uint = has_x_labels ? 2 : 1
+        if inner.height <= bottom_h : return
+
+        let axis_x = inner.x + y_label_w
+        let axis_y = inner.bottom() - bottom_h
+        let plot_x = axis_x + 1
+        let plot_y = inner.y
+        let plot_w = inner.right() > plot_x ? inner.right() - plot_x : 0
+        let plot_h = axis_y > plot_y ? axis_y - plot_y : 0
+        if plot_w == 0 || plot_h == 0 : return
+
+        let x_st = this.style.patch(this.x_axis.style)
+        let y_st = this.style.patch(this.y_axis.style)
+
+        // Draw Y axis line, X axis line, and origin corner
+        let r: uint = 0
+        while r < plot_h {
+            buf.set_cell(axis_x, plot_y + r, "│", y_st)
+            r++
+        }
+        buf.set_cell(axis_x, axis_y, "└", x_st)
+        let c: uint = 0
+        while c < plot_w {
+            buf.set_cell(plot_x + c, axis_y, "─", x_st)
+            c++
+        }
+
+        // Draw Y axis labels (bottom-to-top)
+        let y_cnt = this.y_axis.labels.length
+        if y_label_w > 0 && y_cnt > 0 {
+            let i: uint = 0
+            while i < y_cnt {
+                let ly = y_cnt == 1
+                    ? axis_y - 1
+                    : (axis_y - 1) - (i * (plot_h > 1 ? plot_h - 1 : 0)) / (y_cnt - 1)
+                let lbl = this.y_axis.labels[i]
+                let lx = aligned_x(inner.x, y_label_w - 1, string_width(lbl), .right)
+                buf.set_string_clipped(lx, ly, y_label_w - 1, lbl, y_st)
+                i++
+            }
+        }
+        if this.y_axis.title.bytes > 0 {
+            buf.set_string_clipped(plot_x, plot_y, plot_w, this.y_axis.title, y_st)
+        }
+
+        // Draw X axis labels on row below X axis
+        if has_x_labels && axis_y + 1 < inner.bottom() {
+            let lx_row = axis_y + 1
+            let x_cnt = this.x_axis.labels.length
+            if x_cnt > 0 {
+                let i: uint = 0
+                while i < x_cnt {
+                    let lbl = this.x_axis.labels[i]
+                    let lw = string_width(lbl)
+                    let pos_x = x_cnt == 1
+                        ? plot_x
+                        : plot_x + (i * (plot_w > lw ? plot_w - lw : 0)) / (x_cnt - 1)
+                    buf.set_string_clipped(pos_x, lx_row, inner.right() - pos_x, lbl, x_st)
+                    i++
+                }
+            } else if this.x_axis.title.bytes > 0 {
+                let tx = aligned_x(plot_x, plot_w, string_width(this.x_axis.title), .right)
+                buf.set_string_clipped(tx, lx_row, plot_w, this.x_axis.title, x_st)
+            }
+        }
+
+        // Plot each dataset onto the plot area
+        let xmin, xmax, ymin, ymax = this.resolve_bounds()
+        let plot_area = Rect.new(plot_x, plot_y, plot_w, plot_h)
+
+        each this.datasets as ds {
+            if ds.points.length == 0 : continue
+            let ctx = CanvasContext.new(plot_w, plot_h, xmin, xmax, ymin, ymax, ds.marker)
+            let col = ds.style.fg
+            if ds.graph_type == .scatter || ds.points.length == 1 {
+                each ds.points as pt {
+                    ctx.set_point(pt.x, pt.y, col)
+                }
+            } else {
+                let i: uint = 0
+                while i + 1 < ds.points.length {
+                    let p0 = ds.points[i]
+                    let p1 = ds.points[i + 1]
+                    ctx.draw_line(p0.x, p0.y, p1.x, p1.y, col)
+                    i++
+                }
+            }
+            ctx.flush(plot_area, buf, this.style)
+        }
+
+        // Optional top-right legend box
+        if this.show_legend && plot_w >= 8 && plot_h >= 3 {
+            let max_name: uint = 0
+            let named_count: uint = 0
+            each this.datasets as ds {
+                if ds.name.bytes > 0 {
+                    let w = string_width(ds.name)
+                    if w > max_name : max_name = w
+                    named_count++
+                }
+            }
+            if named_count > 0 {
+                let leg_w = sat_add(max_name, 4)
+                let leg_h = sat_add(named_count, 2)
+                if leg_w <= plot_w && leg_h <= plot_h {
+                    let leg_rect = Rect.new(plot_area.right() - leg_w, plot_area.y, leg_w, leg_h)
+                    Clear.new(this.style).render(leg_rect, buf)
+                    let leg_blk = Block { borders: .plain, style: this.style, border_style: x_st }
+                    leg_blk.render(leg_rect, buf)
+                    let li = leg_blk.inner(leg_rect)
+                    let row: uint = 0
+                    each this.datasets as ds {
+                        if ds.name.bytes == 0 || row >= li.height : continue
+                        buf.set_string_clipped(li.x, li.y + row, 2, "● ", this.style.patch(ds.style))
+                        if li.width > 2 {
+                            buf.set_string_clipped(li.x + 2, li.y + row, li.width - 2, ds.name, this.style)
+                        }
+                        row++
+                    }
+                }
+            }
+        }
+    }
+}

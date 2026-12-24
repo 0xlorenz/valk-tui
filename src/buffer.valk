@@ -31,104 +31,19 @@ fn is_unsafe_control(cp: u32) bool {
     return cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)
 }
 
+@shared ASCII_STRINGS: [String x 95] (.{
+    " ", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/",
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?",
+    "@", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+    "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "[", "\\", "]", "^", "_",
+    "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+    "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "{", "|", "}", "~"
+})
+
 /// Returns a pre-allocated single-byte string literal for printable ASCII (`0x20..0x7e`)
-/// to avoid per-character heap allocations in hot rendering and parsing paths.
+/// in O(1) without heap allocation.
 fn ascii_char_string(b: u8) String {
-    if b == ' ' : return " "
-    if b == '!' : return "!"
-    if b == '"' : return "\""
-    if b == '#' : return "#"
-    if b == '$' : return "$"
-    if b == '%' : return "%"
-    if b == '&' : return "&"
-    if b == '\'' : return "'"
-    if b == '(' : return "("
-    if b == ')' : return ")"
-    if b == '*' : return "*"
-    if b == '+' : return "+"
-    if b == ',' : return ","
-    if b == '-' : return "-"
-    if b == '.' : return "."
-    if b == '/' : return "/"
-    if b == '0' : return "0"
-    if b == '1' : return "1"
-    if b == '2' : return "2"
-    if b == '3' : return "3"
-    if b == '4' : return "4"
-    if b == '5' : return "5"
-    if b == '6' : return "6"
-    if b == '7' : return "7"
-    if b == '8' : return "8"
-    if b == '9' : return "9"
-    if b == ':' : return ":"
-    if b == ';' : return ";"
-    if b == '<' : return "<"
-    if b == '=' : return "="
-    if b == '>' : return ">"
-    if b == '?' : return "?"
-    if b == '@' : return "@"
-    if b == 'A' : return "A"
-    if b == 'B' : return "B"
-    if b == 'C' : return "C"
-    if b == 'D' : return "D"
-    if b == 'E' : return "E"
-    if b == 'F' : return "F"
-    if b == 'G' : return "G"
-    if b == 'H' : return "H"
-    if b == 'I' : return "I"
-    if b == 'J' : return "J"
-    if b == 'K' : return "K"
-    if b == 'L' : return "L"
-    if b == 'M' : return "M"
-    if b == 'N' : return "N"
-    if b == 'O' : return "O"
-    if b == 'P' : return "P"
-    if b == 'Q' : return "Q"
-    if b == 'R' : return "R"
-    if b == 'S' : return "S"
-    if b == 'T' : return "T"
-    if b == 'U' : return "U"
-    if b == 'V' : return "V"
-    if b == 'W' : return "W"
-    if b == 'X' : return "X"
-    if b == 'Y' : return "Y"
-    if b == 'Z' : return "Z"
-    if b == '[' : return "["
-    if b == '\\' : return "\\"
-    if b == ']' : return "]"
-    if b == '^' : return "^"
-    if b == '_' : return "_"
-    if b == '`' : return "`"
-    if b == 'a' : return "a"
-    if b == 'b' : return "b"
-    if b == 'c' : return "c"
-    if b == 'd' : return "d"
-    if b == 'e' : return "e"
-    if b == 'f' : return "f"
-    if b == 'g' : return "g"
-    if b == 'h' : return "h"
-    if b == 'i' : return "i"
-    if b == 'j' : return "j"
-    if b == 'k' : return "k"
-    if b == 'l' : return "l"
-    if b == 'm' : return "m"
-    if b == 'n' : return "n"
-    if b == 'o' : return "o"
-    if b == 'p' : return "p"
-    if b == 'q' : return "q"
-    if b == 'r' : return "r"
-    if b == 's' : return "s"
-    if b == 't' : return "t"
-    if b == 'u' : return "u"
-    if b == 'v' : return "v"
-    if b == 'w' : return "w"
-    if b == 'x' : return "x"
-    if b == 'y' : return "y"
-    if b == 'z' : return "z"
-    if b == '{' : return "{"
-    if b == '|' : return "|"
-    if b == '}' : return "}"
-    if b == '~' : return "~"
+    if b >= 0x20 && b <= 0x7e : return ASCII_STRINGS[(b - 0x20).to(uint)]
     return " "
 }
 
@@ -268,6 +183,15 @@ fn bytes_slice_to_string(bytes: local &[u8], offset: uint, len: uint) String {
         return Rect { x: sat_add(this.x, dx), y: sat_add(this.y, dy), width: w, height: h }
     }
 
+    /// Returns a `Rect` sized to `percent_x`% by `percent_y`% (`0..100`) centered inside `this`.
+    + fn centered_percent(percent_x: uint, percent_y: uint) Rect {
+        let px = percent_x > 100 ? 100 : percent_x
+        let py = percent_y > 100 ? 100 : percent_y
+        let w = (this.width / 100) * px + ((this.width % 100) * px) / 100
+        let h = (this.height / 100) * py + ((this.height % 100) * py) / 100
+        return this.centered(w, h)
+    }
+
     /// Returns the overlapping region between `this` and `other`, or an empty `Rect`.
     + fn intersection(other: Rect) Rect {
         let x1 = this.x > other.x ? this.x : other.x
@@ -276,6 +200,69 @@ fn bytes_slice_to_string(bytes: local &[u8], offset: uint, len: uint) String {
         let y2 = this.bottom() < other.bottom() ? this.bottom() : other.bottom()
         if x2 <= x1 || y2 <= y1 : return Rect {}
         return Rect { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }
+    }
+
+    /// Returns the smallest `Rect` containing both `this` and `other`.
+    + fn union(other: Rect) Rect {
+        if this.is_empty() : return other
+        if other.is_empty() : return this
+        let x1 = this.x < other.x ? this.x : other.x
+        let y1 = this.y < other.y ? this.y : other.y
+        let x2 = this.right() > other.right() ? this.right() : other.right()
+        let y2 = this.bottom() > other.bottom() ? this.bottom() : other.bottom()
+        return Rect { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }
+    }
+
+    /// Clamps `this` so it stays completely inside `bounds`.
+    + fn clamp(bounds: Rect) Rect {
+        let w = this.width < bounds.width ? this.width : bounds.width
+        let h = this.height < bounds.height ? this.height : bounds.height
+        let x = this.x < bounds.x ? bounds.x : this.x
+        let y = this.y < bounds.y ? bounds.y : this.y
+        let max_x = bounds.right() - w
+        let max_y = bounds.bottom() - h
+        if x > max_x : x = max_x
+        if y > max_y : y = max_y
+        return Rect { x: x, y: y, width: w, height: h }
+    }
+
+    /// Shifts this `Rect` by signed `(dx, dy)` saturating at `0` and `uint.$max`.
+    + fn offset(dx: int, dy: int) Rect {
+        let nx = this.x
+        if dx >= 0 {
+            nx = sat_add(nx, dx.to(uint))
+        } else {
+            let sub = (-dx).to(uint)
+            nx = nx > sub ? nx - sub : 0
+        }
+        let ny = this.y
+        if dy >= 0 {
+            ny = sat_add(ny, dy.to(uint))
+        } else {
+            let sub = (-dy).to(uint)
+            ny = ny > sub ? ny - sub : 0
+        }
+        return Rect { x: nx, y: ny, width: this.width, height: this.height }
+    }
+
+    /// Splits `this` horizontally into `(left, right)` with `left` having `left_width` columns (clamped).
+    + fn split_horizontal(left_width: uint) (Rect, Rect) {
+        let lw = left_width < this.width ? left_width : this.width
+        let rw = this.width - lw
+        return (
+            Rect.new(this.x, this.y, lw, this.height),
+            Rect.new(sat_add(this.x, lw), this.y, rw, this.height)
+        )
+    }
+
+    /// Splits `this` vertically into `(top, bottom)` with `top` having `top_height` rows (clamped).
+    + fn split_vertical(top_height: uint) (Rect, Rect) {
+        let th = top_height < this.height ? top_height : this.height
+        let bh = this.height - th
+        return (
+            Rect.new(this.x, this.y, this.width, th),
+            Rect.new(this.x, sat_add(this.y, th), this.width, bh)
+        )
     }
 
     /// Returns whether two rectangles have equal position and dimensions.
@@ -383,65 +370,186 @@ fn bytes_slice_to_string(bytes: local &[u8], offset: uint, len: uint) String {
     return out.into_string()
 }
 
+// Sorted inclusive (start, end) pairs of zero-width Unicode ranges (combining marks, joiners, VS)
+@shared ZERO_WIDTH_RANGES: [u32 x 44] (.{
+    0x0300, 0x036f,
+    0x0483, 0x0489,
+    0x0591, 0x05bd,
+    0x0610, 0x061a,
+    0x064b, 0x065f,
+    0x0670, 0x0670,
+    0x06d6, 0x06dc,
+    0x06df, 0x06e4,
+    0x06e7, 0x06e8,
+    0x06ea, 0x06ed,
+    0x0711, 0x0711,
+    0x0730, 0x074a,
+    0x1ab0, 0x1aff,
+    0x1dc0, 0x1dff,
+    0x200b, 0x200f,
+    0x202a, 0x202e,
+    0x2060, 0x206f,
+    0x20d0, 0x20ff,
+    0xfe00, 0xfe0f,
+    0xfe20, 0xfe2f,
+    0xfeff, 0xfeff,
+    0xe0100, 0xe01ef
+})
+
+// Sorted inclusive (start, end) pairs of East Asian Wide / Fullwidth and wide Emoji ranges
+@shared WIDE_RANGES: [u32 x 92] (.{
+    0x1100, 0x115f,
+    0x231a, 0x231b,
+    0x2329, 0x232a,
+    0x23e9, 0x23ec,
+    0x23f0, 0x23f0,
+    0x23f3, 0x23f3,
+    0x25fd, 0x25fe,
+    0x2614, 0x2615,
+    0x2648, 0x2653,
+    0x267f, 0x267f,
+    0x2693, 0x2693,
+    0x26a1, 0x26a1,
+    0x26aa, 0x26ab,
+    0x26bd, 0x26be,
+    0x26c4, 0x26c5,
+    0x26ce, 0x26ce,
+    0x26d4, 0x26d4,
+    0x26ea, 0x26ea,
+    0x26f2, 0x26f3,
+    0x26f5, 0x26f5,
+    0x26fa, 0x26fa,
+    0x26fd, 0x26fd,
+    0x2705, 0x2705,
+    0x270a, 0x270b,
+    0x2728, 0x2728,
+    0x274c, 0x274c,
+    0x274e, 0x274e,
+    0x2753, 0x2755,
+    0x2757, 0x2757,
+    0x2795, 0x2797,
+    0x27b0, 0x27b0,
+    0x27bf, 0x27bf,
+    0x2b1b, 0x2b1c,
+    0x2b50, 0x2b50,
+    0x2b55, 0x2b55,
+    0x2e80, 0x303e,
+    0x3041, 0x33ff,
+    0x3400, 0x4dbf,
+    0x4e00, 0xa4cf,
+    0xa960, 0xa97c,
+    0xac00, 0xd7a3,
+    0xf900, 0xfaff,
+    0xfe10, 0xfe19,
+    0xfe30, 0xfe6b,
+    0xff01, 0xff60,
+    0xffe0, 0xffe6
+})
+
+@shared WIDE_SMP_RANGES: [u32 x 16] (.{
+    0x1f004, 0x1f004,
+    0x1f0cf, 0x1f0cf,
+    0x1f1e6, 0x1f1ff,
+    0x1f300, 0x1f64f,
+    0x1f680, 0x1f6ff,
+    0x1f900, 0x1f9ff,
+    0x1fa70, 0x1faff,
+    0x20000, 0x3fffd
+})
+
+fn in_range_table(cp: u32, table: local &[u32]) bool {
+    let pairs = table.length / 2
+    if pairs == 0 : return false
+    let lo: uint = 0
+    let hi = pairs
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = table[mid * 2]
+        let end = table[mid * 2 + 1]
+        if cp < start {
+            hi = mid
+        } else if cp > end {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_emoji_modifier(cp: u32) bool {
+    return cp >= 0x1f3fb && cp <= 0x1f3ff
+}
+
 /// Returns the terminal display width in columns of a Unicode codepoint: `0`, `1`, or `2`.
 + fn char_width(cp: u32) uint {
-    if cp == 0 : return 0
-    // C0 / C1 control characters
+    // Fast path for printable ASCII
+    if cp >= 0x20 && cp < 0x7f : return 1
     if cp < 0x20 || (cp >= 0x7f && cp < 0xa0) : return 0
-    // Common zero-width combining marks, joiners, and variation selectors
-    if (cp >= 0x0300 && cp <= 0x036f)
-        || (cp >= 0x1ab0 && cp <= 0x1aff)
-        || (cp >= 0x1dc0 && cp <= 0x1dff)
-        || (cp >= 0x200b && cp <= 0x200f)
-        || (cp >= 0x202a && cp <= 0x202e)
-        || (cp >= 0x2060 && cp <= 0x206f)
-        || (cp >= 0x20d0 && cp <= 0x20ff)
-        || (cp >= 0xfe00 && cp <= 0xfe0f)
-        || (cp >= 0xfe20 && cp <= 0xfe2f)
-        || cp == 0xfeff
-    {
-        return 0
+    if cp < 0x0300 : return 1
+    if in_range_table(cp, ZERO_WIDTH_RANGES) : return 0
+    if cp >= 0x10000 {
+        return in_range_table(cp, WIDE_SMP_RANGES) ? 2 : 1
     }
-    // East Asian Wide / Fullwidth and common wide Emoji blocks
-    if (cp >= 0x1100 && cp <= 0x115f)
-        || cp == 0x2329 || cp == 0x232a
-        || (cp >= 0x231a && cp <= 0x231b)
-        || (cp >= 0x23e9 && cp <= 0x23ec)
-        || cp == 0x23f0 || cp == 0x23f3
-        || (cp >= 0x25fd && cp <= 0x25fe)
-        || (cp >= 0x2614 && cp <= 0x2615)
-        || (cp >= 0x2648 && cp <= 0x2653)
-        || cp == 0x267f || cp == 0x2693 || cp == 0x26a1
-        || (cp >= 0x26aa && cp <= 0x26ab)
-        || (cp >= 0x26bd && cp <= 0x26be)
-        || (cp >= 0x26c4 && cp <= 0x26c5)
-        || cp == 0x26ce || cp == 0x26d4 || cp == 0x26ea
-        || (cp >= 0x26f2 && cp <= 0x26f3)
-        || cp == 0x26f5 || cp == 0x26fa || cp == 0x26fd
-        || cp == 0x2705 || (cp >= 0x270a && cp <= 0x270b)
-        || cp == 0x2728 || cp == 0x274c || cp == 0x274e
-        || (cp >= 0x2753 && cp <= 0x2755) || cp == 0x2757
-        || (cp >= 0x2795 && cp <= 0x2797) || cp == 0x27b0 || cp == 0x27bf
-        || (cp >= 0x2e80 && cp <= 0x303e)
-        || (cp >= 0x3041 && cp <= 0x33ff)
-        || (cp >= 0x3400 && cp <= 0x4dbf)
-        || (cp >= 0x4e00 && cp <= 0xa4cf)
-        || (cp >= 0xa960 && cp <= 0xa97c)
-        || (cp >= 0xac00 && cp <= 0xd7a3)
-        || (cp >= 0xf900 && cp <= 0xfaff)
-        || (cp >= 0xfe10 && cp <= 0xfe19)
-        || (cp >= 0xfe30 && cp <= 0xfe6b)
-        || (cp >= 0xff01 && cp <= 0xff60)
-        || (cp >= 0xffe0 && cp <= 0xffe6)
-        || (cp >= 0x1f300 && cp <= 0x1f64f)
-        || (cp >= 0x1f680 && cp <= 0x1f6ff)
-        || (cp >= 0x1f900 && cp <= 0x1f9ff)
-        || (cp >= 0x1fa70 && cp <= 0x1faff)
-        || (cp >= 0x20000 && cp <= 0x3fffd)
-    {
-        return 2
-    }
+    if cp >= 0x1100 && in_range_table(cp, WIDE_RANGES) : return 2
     return 1
+}
+
+// Advances from `pos` across a single grapheme cluster (base + combining marks,
+// VS16 emoji promotion, skin-tone modifiers, and ZWJ emoji sequences).
+// Returns (next_byte_pos, display_width).
+fn scan_grapheme(bytes: local &[u8], pos: uint) (uint, uint) {
+    let len = bytes.length
+    let cp, n = utf8_decode_bytes(bytes, pos)
+    if n == 0 : return (pos, 0)
+    if is_unsafe_control(cp) : return (pos + n, 0)
+    let w = char_width(cp)
+    if w == 0 : return (pos + n, 0)
+
+    let next_pos = pos + n
+    let is_ri = cp >= 0x1f1e6 && cp <= 0x1f1ff
+    // Regional indicator flag pair (2 RI codepoints = 1 2-column flag)
+    if is_ri && next_pos < len {
+        let ncp, nn = utf8_decode_bytes(bytes, next_pos)
+        if nn > 0 && ncp >= 0x1f1e6 && ncp <= 0x1f1ff {
+            next_pos += nn
+            return (next_pos, 2)
+        }
+    }
+
+    while next_pos < len {
+        let ncp, nn = utf8_decode_bytes(bytes, next_pos)
+        if nn == 0 || is_unsafe_control(ncp) : break
+        if ncp == 0xfe0f {
+            // VS16 emoji presentation selector promotes narrow symbol to width 2
+            if w == 1 && cp >= 0x2000 : w = 2
+            next_pos += nn
+            continue
+        }
+        if ncp == 0x200d {
+            // Zero-Width Joiner: attach the joiner and the following non-control codepoint
+            next_pos += nn
+            if next_pos < len {
+                let jcp, jn = utf8_decode_bytes(bytes, next_pos)
+                if jn > 0 && !is_unsafe_control(jcp) {
+                    if w == 1 : w = 2
+                    next_pos += jn
+                }
+            }
+            continue
+        }
+        if is_emoji_modifier(ncp) {
+            if w == 1 : w = 2
+            next_pos += nn
+            continue
+        }
+        if char_width(ncp) == 0 {
+            next_pos += nn
+            continue
+        }
+        break
+    }
+    return (next_pos, w)
 }
 
 /// Zero-copy display width computation in terminal columns over a UTF-8 byte slice.
@@ -452,14 +560,17 @@ fn bytes_slice_to_string(bytes: local &[u8], offset: uint, len: uint) String {
     while pos < len {
         let b0 = bytes[pos]
         if b0 >= 0x20 && b0 < 0x7f {
-            total++
-            pos++
-            continue
+            let np = pos + 1
+            if np >= len || bytes[np] < 0x80 {
+                total++
+                pos = np
+                continue
+            }
         }
-        let cp, n = utf8_decode_bytes(bytes, pos)
-        if n == 0 : break
-        total = sat_add(total, char_width(cp))
-        pos += n
+        let next_pos, w = scan_grapheme(bytes, pos)
+        if next_pos <= pos : break
+        total = sat_add(total, w)
+        pos = next_pos
     }
     return total
 }
@@ -701,25 +812,13 @@ fn symbol_width(sym: String) uint {
 
             let cp, n = utf8_decode_bytes(bytes, pos)
             if n == 0 : break
-            if is_unsafe_control(cp) {
-                pos += n
-                continue
-            }
-            let w = char_width(cp)
+            let next_pos, w = scan_grapheme(bytes, pos)
+            if next_pos <= pos : break
             if w == 0 {
-                pos += n
+                pos = next_pos
                 continue
             }
             if col + w > limit : break
-
-            // Attach trailing non-control zero-width combining marks to this grapheme cell
-            let next_pos = pos + n
-            while next_pos < len {
-                let ncp, nn = utf8_decode_bytes(bytes, next_pos)
-                if nn == 0 : break
-                if char_width(ncp) != 0 || is_unsafe_control(ncp) : break
-                next_pos += nn
-            }
 
             let sym: String = ""
             if cp == 0xfffd && n == 1 && next_pos == pos + 1 {
@@ -801,23 +900,11 @@ fn symbol_width(sym: String) uint {
             let pos: uint = 0
             let len = sp.text.bytes
             while pos < len && out_col < limit {
-                let cp, n = utf8_decode_bytes(sp.text, pos)
-                if n == 0 : break
-                if is_unsafe_control(cp) {
-                    pos += n
-                    continue
-                }
-                let w = char_width(cp)
+                let next_pos, w = scan_grapheme(sp.text, pos)
+                if next_pos <= pos : break
                 if w == 0 {
-                    pos += n
+                    pos = next_pos
                     continue
-                }
-                let next_pos = pos + n
-                while next_pos < len {
-                    let ncp, nn = utf8_decode_bytes(sp.text, next_pos)
-                    if nn == 0 : break
-                    if char_width(ncp) != 0 || is_unsafe_control(ncp) : break
-                    next_pos += nn
                 }
 
                 if src_col + w <= scroll_x {
@@ -999,12 +1086,119 @@ fn symbol_width(sym: String) uint {
         }
     }
 
+    /// Emits minimal inline ANSI updates relative to row 0 of an inline viewport without
+    /// erasing scrollback (`\x1b[2J`). Assumes the terminal cursor starts at row `cur_row`
+    /// inside the viewport and returns the ending `(cursor_x, cursor_y)` inside the viewport.
+    fn diff_to_ansi_inline(
+        prev: Buffer,
+        out: ByteBuffer,
+        profile: ColorProfile,
+        full_redraw: bool,
+        start_row: uint
+    ) (uint, uint, bool) {
+        let size_changed = this.area.width != prev.area.width || this.area.height != prev.area.height
+        let do_full = full_redraw || size_changed
+        let cur_style = Style.default()
+        let cur_y = start_row
+        let cur_x: uint = 0
+        let at_col_known = false
+        let wrote_any = false
+
+        let h = this.area.height
+        let w = this.area.width
+        let y: uint = 0
+        while y < h {
+            let row_base = y * w
+            if do_full {
+                move_inline_row(out, cur_y, y)
+                out.write("\r\x1b[0m\x1b[2K")
+                cur_style = Style.default()
+                cur_y = y
+                cur_x = 0
+                at_col_known = true
+                wrote_any = true
+            }
+            let x: uint = 0
+            while x < w {
+                let idx = row_base + x
+                let cell = this.cells[idx]
+                if cell.skip {
+                    x++
+                    continue
+                }
+                let changed = do_full
+                    ? !cell.is_empty_default()
+                    : !cell.equals(prev.cells[idx])
+                if changed {
+                    if cur_y != y {
+                        move_inline_row(out, cur_y, y)
+                        cur_y = y
+                        at_col_known = false
+                    }
+                    if !at_col_known || cur_x != x {
+                        out.write("\x1b[")
+                        out.write_uint_ascii(x + 1)
+                        out.write_byte('G')
+                        cur_x = x
+                        at_col_known = true
+                    }
+                    let eff_style = profile == .truecolor ? cell.style : cell.style.downgrade(profile)
+                    eff_style.write_sgr_diff(cur_style, out)
+                    cur_style = eff_style
+                    let sym = cell.symbol.bytes == 0 ? " " : cell.symbol
+                    out.write(sym)
+                    let cw: uint = (x + 1 < w && this.cells[idx + 1].skip) ? 2 : 1
+                    cur_x = x + cw
+                    wrote_any = true
+                }
+                x++
+            }
+            y++
+        }
+
+        if !cur_style.is_default() {
+            out.write("\x1b[0m")
+        }
+        return (cur_x, cur_y, wrote_any)
+    }
+
     /// Streams minimal ANSI diff escape sequences into any `io.Writer`.
+    ///
+    /// Fast-paths `ByteBuffer` writers with zero intermediate allocation.
     + fn diff_to_ansi_into(prev: Buffer, out: io.Writer, full_redraw: bool (false)) !io.IoError {
+        this.diff_to_ansi_for_into(prev, out, .truecolor, full_redraw) !>
+    }
+
+    /// Streams minimal ANSI diff escape sequences downgraded to `profile` into any `io.Writer`.
+    + fn diff_to_ansi_for_into(
+        prev: Buffer,
+        out: io.Writer,
+        profile: ColorProfile,
+        full_redraw: bool (false)
+    ) !io.IoError {
+        match out {
+            ByteBuffer as bb => {
+                this.diff_to_ansi_for(prev, bb, profile, full_redraw)
+                return
+            }
+            default => {}
+        }
         let scratch = ByteBuffer.new(4096)
-        this.diff_to_ansi(prev, scratch, full_redraw)
+        this.diff_to_ansi_for(prev, scratch, profile, full_redraw)
         if scratch.length > 0 {
             io.write_all(out, scratch.view(0, scratch.length)) !>
         }
+    }
+}
+
+fn move_inline_row(out: ByteBuffer, from_y: uint, to_y: uint) {
+    if to_y > from_y {
+        out.write("\x1b[")
+        out.write_uint_ascii(to_y - from_y)
+        out.write_byte('B')
+    } else if from_y > to_y {
+        out.write("\x1b[")
+        out.write_uint_ascii(from_y - to_y)
+        out.write_byte('A')
     }
 }

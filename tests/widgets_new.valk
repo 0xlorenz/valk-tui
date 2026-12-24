@@ -1,0 +1,307 @@
+use tui
+
+test "Block ascii/dashed borders, Table footer & zebra rows, LineGauge, and Throbber" {
+    let buf = tui.Buffer.new(6, 3)
+    let ascii_blk = tui.Block { borders: .ascii }
+    ascii_blk.render(tui.Rect.new(0, 0, 6, 3), buf)
+    assert(buf.row_text(0) == "+----+")
+    assert(buf.row_text(1) == "|    |")
+    assert(buf.row_text(2) == "+----+")
+
+    let dashed_blk = tui.Block { borders: .dashed }
+    dashed_blk.render(tui.Rect.new(0, 0, 6, 3), buf)
+    assert(buf.row_text(0) == "┌┄┄┄┄┐")
+    assert(buf.row_text(1) == "┆    ┆")
+
+    // Table with footer and zebra alt_row_style
+    let tbl = tui.Table {
+        headers: Array[String]{ "Name", "Val" }
+        rows: Array[Array[String]]{
+            Array[String]{ "A", "10" },
+            Array[String]{ "B", "20" },
+            Array[String]{ "C", "30" }
+        }
+        footer: Array[String]{ "Sum", "60" }
+        widths: Array[tui.Constraint]{ tui.Constraint.fixed(5), tui.Constraint.fixed(4) }
+        alt_row_style: tui.Style.default().with_dim()
+    }
+    let tbuf = tui.Buffer.new(10, 4)
+    tbl.render(tui.Rect.new(0, 0, 10, 4), tbuf)
+    // Height 4 = 1 header + 2 visible body rows + 1 footer
+    assert(tbuf.row_text(0).starts_with("Name"))
+    assert(tbuf.row_text(1).starts_with("A"))
+    assert(tbuf.row_text(2).starts_with("B"))
+    assert(tbuf.row_text(3).starts_with("Sum") && tbuf.row_text(3).contains("60"))
+    let alt_cell = tbuf.get(0, 2) ?? { assert(false) return }
+    assert(alt_cell.style.dim)
+
+    // LineGauge
+    let lg = tui.LineGauge.percent(50)
+    let lgbuf = tui.Buffer.new(14, 1)
+    lg.render(tui.Rect.new(0, 0, 14, 1), lgbuf)
+    // "50% " (4 cols) + 10 bar cols => 5 filled + 5 unfilled
+    assert(lgbuf.row_text(0) == "50% ━━━━━─────")
+
+    // Throbber alias + bounce/circle presets
+    let th = tui.Throbber.circle("Sync")
+    assert(th.current_frame() == "◐")
+    th.tick()
+    assert(th.current_frame() == "◓")
+    let bn = tui.Spinner.bounce()
+    assert(bn.current_frame() == "⠁")
+}
+
+test "TextInput selection, kill/yank (Ctrl+Y), and validation" {
+    let input = tui.TextInput.new()
+    input.set_value("hello world")
+
+    // Shift+Left selects last 5 chars ("world")
+    let i: uint = 0
+    while i < 5 {
+        input.handle_key(tui.KeyEvent.code(.left, tui.Modifiers { shift: true }))
+        i++
+    }
+    assert(input.has_selection())
+    assert(input.selected_text() == "world")
+
+    // Typing replaces active selection
+    input.handle_key(tui.KeyEvent.char("v"))
+    assert(!input.has_selection())
+    assert(input.value == "hello v")
+
+    // select_all + Backspace clears
+    input.select_all()
+    assert(input.selected_text() == "hello v")
+    input.handle_key(tui.KeyEvent.code(.backspace))
+    assert(input.value == "")
+
+    // Kill with Ctrl+W and yank with Ctrl+Y
+    input.set_value("alpha beta")
+    input.handle_key(tui.KeyEvent.char("w", tui.Modifiers { ctrl: true }))
+    assert(input.value == "alpha " && input.kill_buffer == "beta")
+    input.handle_key(tui.KeyEvent.code(.home))
+    input.handle_key(tui.KeyEvent.char("y", tui.Modifiers { ctrl: true }))
+    assert(input.value == "betaalpha ")
+
+    // Validation with local fn + rendering error on row 2
+    let ok = input.validate(fn(val: local &[u8]) ?String {
+        if val.length > 5 : return "Too long"
+        return null
+    })
+    assert(!ok && !input.is_valid())
+    let buf = tui.Buffer.new(14, 2)
+    input.render(tui.Rect.new(0, 0, 14, 2), buf)
+    assert(buf.row_text(1).starts_with("Too long"))
+
+    input.set_value("ok")
+    assert(input.validate(fn(val: local &[u8]) ?String {
+        if val.length > 5 : return "Too long"
+        return null
+    }))
+    assert(input.is_valid())
+}
+
+test "TextArea multiline editing, selection, kill/yank, paste, line numbers, and scroll" {
+    let ta = tui.TextArea.new("line one\nline two")
+    assert(ta.line_count() == 2)
+    assert(ta.cursor_row == 1 && ta.cursor_col == 8)
+
+    // Enter splits line; Backspace joins back
+    ta.handle_key(tui.KeyEvent.code(.enter))
+    ta.handle_key(tui.KeyEvent.char("!"))
+    assert(ta.value() == "line one\nline two\n!")
+    ta.handle_key(tui.KeyEvent.code(.left))
+    ta.handle_key(tui.KeyEvent.code(.backspace))
+    assert(ta.value() == "line one\nline two!")
+
+    // Multiline selection across lines and delete_selection
+    ta.handle_key(tui.KeyEvent.code(.home))
+    ta.handle_key(tui.KeyEvent.code(.up, tui.Modifiers { shift: true }))
+    assert(ta.has_selection())
+    assert(ta.selected_text() == "line one\n")
+    assert(ta.delete_selection())
+    assert(ta.value() == "line two!")
+
+    // Multiline paste strips ESC and preserves newlines
+    ta.clear()
+    ta.handle_paste(tui.PasteEvent { text: "a\r\nb\x1b[31mc" })
+    assert(ta.line_count() == 2 && ta.value() == "a\nb[31mc")
+
+    // Ctrl+U kill and Ctrl+Y yank
+    ta.handle_key(tui.KeyEvent.char("u", tui.Modifiers { ctrl: true }))
+    assert(ta.lines[1] == "" && ta.kill_buffer == "b[31mc")
+    ta.handle_key(tui.KeyEvent.char("y", tui.Modifiers { ctrl: true }))
+    assert(ta.lines[1] == "b[31mc")
+
+    // Line numbers and scrolling
+    ta.set_value("one\ntwo\nthree\nfour")
+    ta.show_line_numbers = true
+    let buf = tui.Buffer.new(12, 2)
+    ta.render(tui.Rect.new(0, 0, 12, 2), buf)
+    // Cursor is at row 3 (line 4), height 2 -> scrolled to show lines 3 and 4
+    assert(ta.scroll_y == 2)
+    assert(buf.row_text(0).contains("3│ three"))
+    assert(buf.row_text(1).contains("4│ four"))
+}
+
+test "BrailleGrid, Canvas (Braille & HalfBlock), and Chart plotting" {
+    let g = tui.BrailleGrid.new(4, 2)
+    assert(g.pixel_width == 8 && g.pixel_height == 8)
+    g.draw_line(0, 0, 7, 7, tui.Color.cyan())
+    let buf = tui.Buffer.new(4, 2)
+    g.render(tui.Rect.new(0, 0, 4, 2), buf)
+    let c0 = buf.get(0, 0) ?? { assert(false) return }
+    assert(c0.symbol != " " && c0.style.fg == tui.Color.cyan())
+
+    // Canvas immediate-mode paint_with (local fn) + label
+    let canvas = tui.Canvas.new(0.0, 10.0, 0.0, 10.0, .braille)
+    let cbuf = tui.Buffer.new(10, 5)
+    canvas.paint_with(tui.Rect.new(0, 0, 10, 5), cbuf, fn(ctx: tui.CanvasContext) {
+        ctx.draw_rect(1.0, 1.0, 8.0, 8.0, tui.Color.green())
+        ctx.draw_circle(5.0, 5.0, 2.0, tui.Color.yellow())
+        ctx.print_text(0.0, 10.0, "TOP", tui.Style.default().with_bold())
+    })
+    assert(cbuf.row_text(0).starts_with("TOP"))
+
+    // Half-block canvas with distinct top & bottom pixel colors
+    let hb = tui.Canvas.new(0.0, 1.0, 0.0, 1.0, .half_block)
+        .add_point(0.0, 1.0, tui.Color.red())
+        .add_point(0.0, 0.0, tui.Color.blue())
+    let hbuf = tui.Buffer.new(2, 1)
+    hb.render(tui.Rect.new(0, 0, 2, 1), hbuf)
+    let hc = hbuf.get(0, 0) ?? { assert(false) return }
+    assert(hc.symbol == "▀" && hc.style.fg == tui.Color.red() && hc.style.bg == tui.Color.blue())
+
+    // Chart with auto-bounds, axes, labels, and legend
+    let ds = tui.Dataset.new("CPU", Array[tui.Point]{
+        tui.Point.new(0.0, 10.0),
+        tui.Point.new(5.0, 50.0),
+        tui.Point.new(10.0, 90.0)
+    }, tui.Style.default().with_fg(tui.Color.green()))
+    let chart = tui.Chart {
+        datasets: Array[tui.Dataset]{ ds }
+        x_axis: tui.Axis { labels: Array[String]{ "0s", "10s" } }
+        y_axis: tui.Axis { labels: Array[String]{ "0", "100" } }
+    }
+    let chbuf = tui.Buffer.new(24, 8)
+    chart.render(tui.Rect.new(0, 0, 24, 8), chbuf)
+    let snap = chbuf.to_plain_string()
+    assert(snap.contains("100") && snap.contains("0s") && snap.contains("10s"))
+    assert(snap.contains("└") && snap.contains("CPU"))
+}
+
+test "Dialog/Modal, Confirm, TreeView, StatusBar/KeyHints, ToastManager, Theme, and run_loop" {
+    // Dialog / Modal
+    let modal = tui.Modal.new(" Delete? ", "Remove item permanently?", Array[String]{ "Cancel", "Delete" })
+    assert(modal.focused_button == 0)
+    assert(!isset(modal.handle_key(tui.KeyEvent.code(.right))))
+    assert(modal.focused_button == 1)
+    let chosen = modal.handle_key(tui.KeyEvent.code(.enter))
+    assert((chosen ?? 99) == 1)
+
+    let tt = tui.TestTerminal.new(40, 12)
+    tt.draw(fn(f: tui.Frame) {
+        f.buffer.fill(f.area, ".", tui.Style.default())
+        f.render(modal, f.area)
+    }) ! { assert(false) return }
+    let msnap = tt.snapshot()
+    assert(msnap.contains("Delete?") && msnap.contains("[ Cancel ]") && msnap.contains("[ Delete ]"))
+
+    // Confirm shortcuts
+    let conf = tui.Confirm.new("Quit", "Exit app?")
+    assert((conf.handle_key(tui.KeyEvent.char("y")) ?? false) == true)
+    let conf2 = tui.Confirm.new("Quit", "Exit app?")
+    assert((conf2.handle_key(tui.KeyEvent.code(.esc)) ?? true) == false)
+
+    // TreeView expand/collapse and navigation
+    let src = tui.TreeNode.branch("src", Array[tui.TreeNode]{
+        tui.TreeNode.leaf("main.valk"),
+        tui.TreeNode.leaf("util.valk")
+    }, false)
+    let tree = tui.TreeView.new(Array[tui.TreeNode]{ src, tui.TreeNode.leaf("README.md") })
+    assert(tree.visible_count() == 2)
+    tree.handle_key(tui.KeyEvent.code(.right))
+    assert(tree.visible_count() == 4)
+    tree.handle_key(tui.KeyEvent.code(.down))
+    let sel_node = tree.selected_node() ?? { assert(false) return }
+    assert(sel_node.label == "main.valk")
+
+    let tbuf = tui.Buffer.new(20, 4)
+    tree.render(tui.Rect.new(0, 0, 20, 4), tbuf)
+    assert(tbuf.row_text(0).contains("▾ src"))
+    assert(tbuf.row_text(1).contains("> ") && tbuf.row_text(1).contains("main.valk"))
+
+    // StatusBar & KeyHints
+    let sb = tui.StatusBar {
+        hints: Array[tui.KeyHint]{ tui.KeyHint.new("q", "Quit"), tui.KeyHint.new("?", "Help") }
+        right: "UTF-8"
+    }
+    let sbbuf = tui.Buffer.new(30, 1)
+    sb.render(tui.Rect.new(0, 0, 30, 1), sbbuf)
+    let srow = sbbuf.row_text(0)
+    assert(srow.starts_with("q Quit  ? Help") && srow.ends_with("UTF-8"))
+
+    // ToastManager push, render, and tick expiry
+    let tm = tui.ToastManager.new(.top_right)
+    tm.success("Saved!", 1000)
+    tm.info("Pinned", 0)
+    assert(tm.count() == 2)
+    let tmbuf = tui.Buffer.new(50, 10)
+    tm.render(tui.Rect.new(0, 0, 50, 10), tmbuf)
+    assert(tmbuf.to_plain_string().contains("Saved!"))
+    assert(!tm.tick(500) && tm.count() == 2)
+    assert(tm.tick(500) && tm.count() == 1)
+    assert(!tm.tick(5000) && tm.count() == 1) // Sticky toast remains
+
+    // Theme presets
+    let themes = Array[tui.Theme]{
+        tui.Theme.ansi_default(),
+        tui.Theme.dark(),
+        tui.Theme.light(),
+        tui.Theme.nord(),
+        tui.Theme.dracula(),
+        tui.Theme.tokyo_night(),
+        tui.Theme.catppuccin_mocha(),
+        tui.Theme.high_contrast()
+    }
+    each themes as th {
+        let blk = th.block("Panel", true)
+        assert(blk.title == "Panel" && blk.title_style.bold)
+        assert(th.highlight_style().bold)
+    }
+
+    // run_loop with local fn hooks + focus_events + inline_height
+    let backend = tui.TestBackend.new(20, 10)
+    backend.push_input("\x1b[I")
+    backend.push_input("q")
+    let term = tui.Terminal.new(backend)
+    let state = LoopTestState {}
+    tui.run_loop(
+        term,
+        fn(ev: tui.Event) bool {
+            let f = ev.as_focus()
+            if isset(f) && f.focused : state.saw_focus = true
+            let k = ev.as_key()
+            if isset(k) && k.is_char("q") : return false
+            return true
+        },
+        fn(frame: tui.Frame) {
+            assert(frame.area.height == 3)
+            frame.buffer.set_string(0, 0, state.saw_focus ? "FOCUSED" : "INIT", tui.Style.default())
+        },
+        tui.AppOptions {
+            tick_ms: 0
+            manage_terminal: true
+            focus_events: true
+            inline_height: 3
+            max_iterations: 10
+        }
+    ) ! { assert(false) return }
+    assert(state.saw_focus)
+    assert(term.buffer.row_text(0).starts_with("FOCUSED"))
+    assert(!backend.raw_mode)
+}
+
+class LoopTestState {
+    saw_focus: bool (false)
+}
