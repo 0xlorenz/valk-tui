@@ -16,7 +16,7 @@ vman install github.com/0xlorenz/valk-tui
 
 ## Quick start
 
-```rust
+```v
 use tui
 
 class MyApp is tui.App {
@@ -76,7 +76,7 @@ Want to build a full dashboard from scratch? Follow the **[Step-by-Step Guide](h
 
 ## Headless testing
 
-```rust
+```v
 let backend = tui.TestBackend.new(40, 10)
 backend.push_input("\x1b[B") // Down arrow
 let term = tui.Terminal.new(backend)
