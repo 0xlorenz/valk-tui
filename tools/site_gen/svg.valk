@@ -1,0 +1,578 @@
+use tui
+
+struct Rgb {
+    r: u8
+    g: u8
+    b: u8
+
+    fn to_hex() String {
+        let hex = "0123456789abcdef"
+        let out = ByteBuffer.new(7)
+        out.write_byte('#')
+        out.write_byte(hex[(this.r >> 4).to(uint)])
+        out.write_byte(hex[(this.r & 15).to(uint)])
+        out.write_byte(hex[(this.g >> 4).to(uint)])
+        out.write_byte(hex[(this.g & 15).to(uint)])
+        out.write_byte(hex[(this.b >> 4).to(uint)])
+        out.write_byte(hex[(this.b & 15).to(uint)])
+        return out.into_string()
+    }
+
+    fn equals(other: Rgb) bool {
+        return this.r == other.r && this.g == other.g && this.b == other.b
+    }
+}
+
+struct SvgOptions {
+    title: String ("valk-tui")
+    default_fg: Rgb (Rgb { r: 205, g: 214, b: 244 })
+    default_bg: Rgb (Rgb { r: 24, g: 24, b: 37 })
+    chrome_bg: Rgb (Rgb { r: 17, g: 17, b: 27 })
+    border_hex: String ("#313244")
+    cursor_x: int (-1)
+    cursor_y: int (-1)
+}
+
+fn ansi_palette(idx: u8) Rgb {
+    if idx == 0 : return Rgb { r: 30, g: 30, b: 46 }
+    if idx == 1 : return Rgb { r: 243, g: 139, b: 168 }
+    if idx == 2 : return Rgb { r: 166, g: 227, b: 161 }
+    if idx == 3 : return Rgb { r: 249, g: 226, b: 175 }
+    if idx == 4 : return Rgb { r: 137, g: 180, b: 250 }
+    if idx == 5 : return Rgb { r: 203, g: 166, b: 247 }
+    if idx == 6 : return Rgb { r: 148, g: 226, b: 213 }
+    if idx == 7 : return Rgb { r: 186, g: 194, b: 222 }
+    if idx == 8 : return Rgb { r: 108, g: 112, b: 134 }
+    if idx == 9 : return Rgb { r: 243, g: 139, b: 168 }
+    if idx == 10 : return Rgb { r: 166, g: 227, b: 161 }
+    if idx == 11 : return Rgb { r: 249, g: 226, b: 175 }
+    if idx == 12 : return Rgb { r: 137, g: 180, b: 250 }
+    if idx == 13 : return Rgb { r: 245, g: 194, b: 231 }
+    if idx == 14 : return Rgb { r: 137, g: 220, b: 235 }
+    return Rgb { r: 205, g: 214, b: 244 }
+}
+
+fn cube_level(v: uint) u8 {
+    if v == 0 : return 0
+    return (55 + v * 40).to(u8)
+}
+
+fn resolve_color(c: tui.Color, fallback: Rgb) Rgb {
+    if c.kind == .reset : return fallback
+    if c.kind == .rgb : return Rgb { r: c.r, g: c.g, b: c.b }
+    if c.kind == .ansi : return ansi_palette(c.index & 15)
+    // indexed 256-color
+    let idx = c.index.to(uint)
+    if idx < 16 : return ansi_palette(c.index)
+    if idx < 232 {
+        let n = idx - 16
+        let r = n / 36
+        let g = (n % 36) / 6
+        let b = n % 6
+        return Rgb { r: cube_level(r), g: cube_level(g), b: cube_level(b) }
+    }
+    let gray = (8 + (idx - 232) * 10).to(u8)
+    return Rgb { r: gray, g: gray, b: gray }
+}
+
+fn resolve_cell_colors(st: tui.Style, opts: SvgOptions) (Rgb, Rgb) {
+    let fg = resolve_color(st.fg, opts.default_fg)
+    let bg = resolve_color(st.bg, opts.default_bg)
+    if st.reverse {
+        return (bg, fg)
+    }
+    return (fg, bg)
+}
+
+fn write_xml_escaped(out: ByteBuffer, s: String) {
+    let i: uint = 0
+    while i < s.bytes {
+        let b = s[i]
+        if b == '&' : out.write("&amp;")
+        else if b == '<' : out.write("&lt;")
+        else if b == '>' : out.write("&gt;")
+        else if b == '"' : out.write("&quot;")
+        else : out.write_byte(b)
+        i++
+    }
+}
+
+fn write_u(out: ByteBuffer, v: uint) {
+    out.write(v.to(String))
+}
+
+fn write_rect(out: ByteBuffer, x: uint, y: uint, w: uint, h: uint, fill: String, dim: bool) {
+    out.write("<rect x=\"")
+    write_u(out, x)
+    out.write("\" y=\"")
+    write_u(out, y)
+    out.write("\" width=\"")
+    write_u(out, w)
+    out.write("\" height=\"")
+    write_u(out, h)
+    out.write("\" fill=\"")
+    out.write(fill)
+    out.write("\" shape-rendering=\"crispEdges\"")
+    if dim : out.write(" fill-opacity=\"0.55\"")
+    out.write("/>")
+}
+
+fn write_line(out: ByteBuffer, x1: uint, y1: uint, x2: uint, y2: uint, stroke: String, sw: uint, dim: bool, dashed: bool) {
+    out.write("<line x1=\"")
+    write_u(out, x1)
+    out.write("\" y1=\"")
+    write_u(out, y1)
+    out.write("\" x2=\"")
+    write_u(out, x2)
+    out.write("\" y2=\"")
+    write_u(out, y2)
+    out.write("\" stroke=\"")
+    out.write(stroke)
+    out.write("\" stroke-width=\"")
+    write_u(out, sw)
+    out.write("\" stroke-linecap=\"square\"")
+    if dim : out.write(" stroke-opacity=\"0.55\"")
+    if dashed : out.write(" stroke-dasharray=\"4 4\"")
+    out.write("/>")
+}
+
+fn write_path(out: ByteBuffer, d: String, stroke: String, sw: uint, dim: bool) {
+    out.write("<path d=\"")
+    out.write(d)
+    out.write("\" fill=\"none\" stroke=\"")
+    out.write(stroke)
+    out.write("\" stroke-width=\"")
+    write_u(out, sw)
+    out.write("\" stroke-linecap=\"square\"")
+    if dim : out.write(" stroke-opacity=\"0.55\"")
+    out.write("/>")
+}
+
+// Renders box-drawing, block-element, or Braille symbols as razor-sharp vector geometry
+// on a 16x32 cell coordinate system. Returns true if handled as vector.
+fn try_render_vector_glyph(out: ByteBuffer, sym: String, x: uint, y: uint, fg: String, dim: bool) bool {
+    let cp, n = tui.utf8_decode_at(sym, 0)
+    if n == 0 || n != sym.bytes : return false
+
+    let cx = x + 8
+    let cy = y + 16
+    let rx = x + 16
+    let by = y + 32
+
+    // Braille U+2800..U+28FF (exact 2x4 dot grid)
+    if cp >= 0x2800 && cp <= 0x28ff {
+        let mask = cp - 0x2800
+        if mask == 0 : return true
+        // Bit layout:
+        // col 0: bit0 (r0), bit1 (r1), bit2 (r2), bit6 (r3)
+        // col 1: bit3 (r0), bit4 (r1), bit5 (r2), bit7 (r3)
+        let bits = [u32]{ 0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80 }
+        let dxs = [uint]{ 2, 2, 2, 2, 10, 10, 10, 10 }
+        let dys = [uint]{ 2, 10, 18, 26, 2, 10, 18, 26 }
+        let i: uint = 0
+        while i < 8 {
+            if (mask & bits[i]) != 0 {
+                out.write("<rect x=\"")
+                write_u(out, x + dxs[i])
+                out.write("\" y=\"")
+                write_u(out, y + dys[i])
+                out.write("\" width=\"4\" height=\"4\" rx=\"1\" fill=\"")
+                out.write(fg)
+                out.write("\"")
+                if dim : out.write(" fill-opacity=\"0.55\"")
+                out.write("/>")
+            }
+            i++
+        }
+        return true
+    }
+
+    // Full & fractional vertical blocks (Sparkline / BarChart / Scrollbar thumb)
+    if cp == 0x2588 { // █
+        write_rect(out, x, y, 16, 32, fg, dim)
+        return true
+    }
+    if cp >= 0x2581 && cp <= 0x2587 { // ▁▂▃▄▅▆▇
+        let eighths = (cp - 0x2580).to(uint)
+        let h = eighths * 4
+        write_rect(out, x, by - h, 16, h, fg, dim)
+        return true
+    }
+    // Left fractional blocks (Gauge): ▏▎▍▌▋▊▉ (U+258F down to U+2589)
+    if cp >= 0x2589 && cp <= 0x258f {
+        let eighths = (0x2590 - cp).to(uint)
+        let w = eighths * 2
+        write_rect(out, x, y, w, 32, fg, dim)
+        return true
+    }
+    // Upper half block ▀ and right half block ▐
+    if cp == 0x2580 {
+        write_rect(out, x, y, 16, 16, fg, dim)
+        return true
+    }
+    if cp == 0x2590 {
+        write_rect(out, cx, y, 8, 32, fg, dim)
+        return true
+    }
+
+    // Light plain box drawing
+    if cp == 0x2500 { // ─
+        write_line(out, x, cy, rx, cy, fg, 2, dim, false)
+        return true
+    }
+    if cp == 0x2502 { // │
+        write_line(out, cx, y, cx, by, fg, 2, dim, false)
+        return true
+    }
+    if cp == 0x250c { // ┌
+        write_path(out, "M" + rx.to(String) + " " + cy.to(String) + " H" + cx.to(String) + " V" + by.to(String), fg, 2, dim)
+        return true
+    }
+    if cp == 0x2510 { // ┐
+        write_path(out, "M" + x.to(String) + " " + cy.to(String) + " H" + cx.to(String) + " V" + by.to(String), fg, 2, dim)
+        return true
+    }
+    if cp == 0x2514 { // └
+        write_path(out, "M" + cx.to(String) + " " + y.to(String) + " V" + cy.to(String) + " H" + rx.to(String), fg, 2, dim)
+        return true
+    }
+    if cp == 0x2518 { // ┘
+        write_path(out, "M" + cx.to(String) + " " + y.to(String) + " V" + cy.to(String) + " H" + x.to(String), fg, 2, dim)
+        return true
+    }
+    if cp == 0x251c { // ├
+        write_line(out, cx, y, cx, by, fg, 2, dim, false)
+        write_line(out, cx, cy, rx, cy, fg, 2, dim, false)
+        return true
+    }
+    if cp == 0x2524 { // ┤
+        write_line(out, cx, y, cx, by, fg, 2, dim, false)
+        write_line(out, x, cy, cx, cy, fg, 2, dim, false)
+        return true
+    }
+    if cp == 0x252c { // ┬
+        write_line(out, x, cy, rx, cy, fg, 2, dim, false)
+        write_line(out, cx, cy, cx, by, fg, 2, dim, false)
+        return true
+    }
+    if cp == 0x2534 { // ┴
+        write_line(out, x, cy, rx, cy, fg, 2, dim, false)
+        write_line(out, cx, y, cx, cy, fg, 2, dim, false)
+        return true
+    }
+    if cp == 0x253c { // ┼
+        write_line(out, x, cy, rx, cy, fg, 2, dim, false)
+        write_line(out, cx, y, cx, by, fg, 2, dim, false)
+        return true
+    }
+
+    // Rounded corners ╭ ╮ ╯ ╰
+    if cp == 0x256d { // ╭
+        write_path(out, "M" + rx.to(String) + " " + cy.to(String) + " Q" + cx.to(String) + " " + cy.to(String) + " " + cx.to(String) + " " + by.to(String), fg, 2, dim)
+        return true
+    }
+    if cp == 0x256e { // ╮
+        write_path(out, "M" + x.to(String) + " " + cy.to(String) + " Q" + cx.to(String) + " " + cy.to(String) + " " + cx.to(String) + " " + by.to(String), fg, 2, dim)
+        return true
+    }
+    if cp == 0x256f { // ╯
+        write_path(out, "M" + cx.to(String) + " " + y.to(String) + " Q" + cx.to(String) + " " + cy.to(String) + " " + x.to(String) + " " + cy.to(String), fg, 2, dim)
+        return true
+    }
+    if cp == 0x2570 { // ╰
+        write_path(out, "M" + cx.to(String) + " " + y.to(String) + " Q" + cx.to(String) + " " + cy.to(String) + " " + rx.to(String) + " " + cy.to(String), fg, 2, dim)
+        return true
+    }
+
+    // Dashed box drawing ┄ ┆
+    if cp == 0x2504 { // ┄
+        write_line(out, x, cy, rx, cy, fg, 2, dim, true)
+        return true
+    }
+    if cp == 0x2506 { // ┆
+        write_line(out, cx, y, cx, by, fg, 2, dim, true)
+        return true
+    }
+
+    // Heavy / thick box drawing ━ ┃ ┏ ┓ ┗ ┛
+    if cp == 0x2501 { // ━
+        write_line(out, x, cy, rx, cy, fg, 4, dim, false)
+        return true
+    }
+    if cp == 0x2503 { // ┃
+        write_line(out, cx, y, cx, by, fg, 4, dim, false)
+        return true
+    }
+    if cp == 0x250f { // ┏
+        write_path(out, "M" + rx.to(String) + " " + cy.to(String) + " H" + cx.to(String) + " V" + by.to(String), fg, 4, dim)
+        return true
+    }
+    if cp == 0x2513 { // ┓
+        write_path(out, "M" + x.to(String) + " " + cy.to(String) + " H" + cx.to(String) + " V" + by.to(String), fg, 4, dim)
+        return true
+    }
+    if cp == 0x2517 { // ┗
+        write_path(out, "M" + cx.to(String) + " " + y.to(String) + " V" + cy.to(String) + " H" + rx.to(String), fg, 4, dim)
+        return true
+    }
+    if cp == 0x251b { // ┛
+        write_path(out, "M" + cx.to(String) + " " + y.to(String) + " V" + cy.to(String) + " H" + x.to(String), fg, 4, dim)
+        return true
+    }
+
+    // Double box drawing ═ ║ ╔ ╗ ╚ ╝
+    if cp == 0x2550 { // ═
+        write_line(out, x, cy - 3, rx, cy - 3, fg, 2, dim, false)
+        write_line(out, x, cy + 3, rx, cy + 3, fg, 2, dim, false)
+        return true
+    }
+    if cp == 0x2551 { // ║
+        write_line(out, cx - 2, y, cx - 2, by, fg, 2, dim, false)
+        write_line(out, cx + 2, y, cx + 2, by, fg, 2, dim, false)
+        return true
+    }
+    if cp == 0x2554 { // ╔
+        write_path(out, "M" + rx.to(String) + " " + (cy - 3).to(String) + " H" + (cx - 2).to(String) + " V" + by.to(String), fg, 2, dim)
+        write_path(out, "M" + rx.to(String) + " " + (cy + 3).to(String) + " H" + (cx + 2).to(String) + " V" + by.to(String), fg, 2, dim)
+        return true
+    }
+    if cp == 0x2557 { // ╗
+        write_path(out, "M" + x.to(String) + " " + (cy - 3).to(String) + " H" + (cx + 2).to(String) + " V" + by.to(String), fg, 2, dim)
+        write_path(out, "M" + x.to(String) + " " + (cy + 3).to(String) + " H" + (cx - 2).to(String) + " V" + by.to(String), fg, 2, dim)
+        return true
+    }
+    if cp == 0x255a { // ╚
+        write_path(out, "M" + (cx - 2).to(String) + " " + y.to(String) + " V" + (cy + 3).to(String) + " H" + rx.to(String), fg, 2, dim)
+        write_path(out, "M" + (cx + 2).to(String) + " " + y.to(String) + " V" + (cy - 3).to(String) + " H" + rx.to(String), fg, 2, dim)
+        return true
+    }
+    if cp == 0x255d { // ╝
+        write_path(out, "M" + (cx + 2).to(String) + " " + y.to(String) + " V" + (cy + 3).to(String) + " H" + x.to(String), fg, 2, dim)
+        write_path(out, "M" + (cx - 2).to(String) + " " + y.to(String) + " V" + (cy - 3).to(String) + " H" + x.to(String), fg, 2, dim)
+        return true
+    }
+
+    return false
+}
+
+fn render_buffer_to_svg(buf: tui.Buffer, opts: SvgOptions) String {
+    let cell_w: uint = 16
+    let cell_h: uint = 32
+    let pad_x: uint = 24
+    let pad_top: uint = 60
+    let pad_bot: uint = 22
+    let content_w = buf.width * cell_w
+    let content_h = buf.height * cell_h
+    let total_w = content_w + pad_x * 2
+    let total_h = content_h + pad_top + pad_bot
+    let disp_w = (total_w * 9) / 16
+    let disp_h = (total_h * 9) / 16
+
+    let out = ByteBuffer.new(32768)
+    out.write("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+    write_u(out, total_w)
+    out.write(" ")
+    write_u(out, total_h)
+    out.write("\" width=\"")
+    write_u(out, disp_w)
+    out.write("\" height=\"")
+    write_u(out, disp_h)
+    out.write("\" role=\"img\" aria-label=\"")
+    write_xml_escaped(out, opts.title)
+    out.write("\">\n")
+
+    out.write("<style>\n")
+    out.write("  .t { font-family: 'JetBrains Mono', 'Fira Code', 'SF Mono', 'Cascadia Code', 'DejaVu Sans Mono', ui-monospace, Menlo, Consolas, monospace; font-size: 26.67px; white-space: pre; }\n")
+    out.write("  .tb { font-weight: 700; }\n")
+    out.write("  .ti { font-style: italic; }\n")
+    out.write("  .tu { text-decoration: underline; }\n")
+    out.write("  .ts { text-decoration: line-through; }\n")
+    out.write("  .td { fill-opacity: 0.55; }\n")
+    out.write("  .chrome { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; font-size: 20px; font-weight: 500; }\n")
+    out.write("</style>\n")
+
+    let bg_hex = opts.default_bg.to_hex()
+    let chrome_hex = opts.chrome_bg.to_hex()
+
+    // Outer terminal window
+    out.write("<rect x=\"1\" y=\"1\" width=\"")
+    write_u(out, total_w - 2)
+    out.write("\" height=\"")
+    write_u(out, total_h - 2)
+    out.write("\" rx=\"18\" fill=\"")
+    out.write(bg_hex)
+    out.write("\" stroke=\"")
+    out.write(opts.border_hex)
+    out.write("\" stroke-width=\"2\"/>\n")
+
+    // Title bar chrome
+    out.write("<clipPath id=\"tbclip\"><rect x=\"2\" y=\"2\" width=\"")
+    write_u(out, total_w - 4)
+    out.write("\" height=\"46\" rx=\"17\"/></clipPath>\n")
+    out.write("<rect x=\"2\" y=\"2\" width=\"")
+    write_u(out, total_w - 4)
+    out.write("\" height=\"46\" fill=\"")
+    out.write(chrome_hex)
+    out.write("\" clip-path=\"url(#tbclip)\"/>\n")
+    out.write("<rect x=\"2\" y=\"30\" width=\"")
+    write_u(out, total_w - 4)
+    out.write("\" height=\"18\" fill=\"")
+    out.write(chrome_hex)
+    out.write("\"/>\n")
+    out.write("<line x1=\"2\" y1=\"48\" x2=\"")
+    write_u(out, total_w - 2)
+    out.write("\" y2=\"48\" stroke=\"")
+    out.write(opts.border_hex)
+    out.write("\" stroke-width=\"1.5\"/>\n")
+
+    // Window dots
+    out.write("<circle cx=\"30\" cy=\"25\" r=\"8\" fill=\"#f38ba8\"/>\n")
+    out.write("<circle cx=\"56\" cy=\"25\" r=\"8\" fill=\"#f9e2af\"/>\n")
+    out.write("<circle cx=\"82\" cy=\"25\" r=\"8\" fill=\"#a6e3a1\"/>\n")
+
+    // Title text
+    out.write("<text x=\"")
+    write_u(out, total_w / 2)
+    out.write("\" y=\"32\" text-anchor=\"middle\" fill=\"#9399b2\" class=\"chrome\">")
+    write_xml_escaped(out, opts.title)
+    out.write("</text>\n")
+
+    // Pass 1: Background color runs (merged horizontally per row)
+    let row: uint = 0
+    while row < buf.height {
+        let py = pad_top + row * cell_h
+        let col: uint = 0
+        while col < buf.width {
+            let cell = buf.get(col, row) ?? tui.Cell.empty()
+            let _, cbg = resolve_cell_colors(cell.style, opts)
+            if cbg.equals(opts.default_bg) {
+                col++
+                continue
+            }
+            let run_start = col
+            col++
+            while col < buf.width {
+                let nc = buf.get(col, row) ?? tui.Cell.empty()
+                let _, nbg = resolve_cell_colors(nc.style, opts)
+                if !nbg.equals(cbg) : break
+                col++
+            }
+            let run_len = col - run_start
+            write_rect(out, pad_x + run_start * cell_w, py, run_len * cell_w, cell_h, cbg.to_hex(), false)
+        }
+        row++
+    }
+    out.write("\n")
+
+    // Pass 2: Vector glyphs (box drawing, blocks, Braille) & text cells
+    row = 0
+    while row < buf.height {
+        let py = pad_top + row * cell_h
+        let baseline = py + 24
+        let col: uint = 0
+        while col < buf.width {
+            let cell = buf.get(col, row) ?? tui.Cell.empty()
+            if cell.skip || cell.style.hidden {
+                col++
+                continue
+            }
+            let sym = cell.symbol
+            if sym == " " || sym.bytes == 0 {
+                col++
+                continue
+            }
+            let cfg, _ = resolve_cell_colors(cell.style, opts)
+            let fg_hex = cfg.to_hex()
+            let px = pad_x + col * cell_w
+
+            if try_render_vector_glyph(out, sym, px, py, fg_hex, cell.style.dim) {
+                col++
+                continue
+            }
+
+            // Merge consecutive plain ASCII text cells with identical style so SVG stays clean and crisp
+            let is_plain_ascii = sym.bytes == 1 && sym[0] >= 0x20 && sym[0] < 0x7f
+            if is_plain_ascii {
+                let run_start = col
+                let text_buf = ByteBuffer.new(32)
+                text_buf.write(sym)
+                col++
+                while col < buf.width {
+                    let nc = buf.get(col, row) ?? tui.Cell.empty()
+                    if nc.skip || nc.style.hidden : break
+                    if !nc.style.equals(cell.style) : break
+                    let ns = nc.symbol
+                    if ns.bytes != 1 || ns[0] < 0x20 || ns[0] >= 0x7f : break
+                    // Allow spaces inside a run if the next char continues the same style
+                    if ns[0] == ' ' {
+                        if col + 1 >= buf.width : break
+                        let nnc = buf.get(col + 1, row) ?? tui.Cell.empty()
+                        if nnc.skip || !nnc.style.equals(cell.style) || nnc.symbol.bytes != 1 || nnc.symbol[0] <= ' ' || nnc.symbol[0] >= 0x7f {
+                            break
+                        }
+                    }
+                    text_buf.write(ns)
+                    col++
+                }
+                let run_str = text_buf.into_string()
+                out.write("<text x=\"")
+                write_u(out, pad_x + run_start * cell_w)
+                out.write("\" y=\"")
+                write_u(out, baseline)
+                out.write("\" fill=\"")
+                out.write(fg_hex)
+                out.write("\" class=\"t")
+                if cell.style.bold : out.write(" tb")
+                if cell.style.italic : out.write(" ti")
+                if cell.style.underline : out.write(" tu")
+                if cell.style.strikethrough : out.write(" ts")
+                if cell.style.dim : out.write(" td")
+                out.write("\"")
+                if run_str.bytes > 1 {
+                    out.write(" textLength=\"")
+                    write_u(out, run_str.bytes * cell_w)
+                    out.write("\" lengthAdjust=\"spacing\"")
+                }
+                out.write(">")
+                write_xml_escaped(out, run_str)
+                out.write("</text>")
+                continue
+            }
+
+            // Single non-ASCII symbol (icons like ▶ ▾ ▸ ✓ ✕ ℹ • spinners etc.)
+            out.write("<text x=\"")
+            write_u(out, px)
+            out.write("\" y=\"")
+            write_u(out, baseline)
+            out.write("\" fill=\"")
+            out.write(fg_hex)
+            out.write("\" class=\"t")
+            if cell.style.bold : out.write(" tb")
+            if cell.style.italic : out.write(" ti")
+            if cell.style.underline : out.write(" tu")
+            if cell.style.strikethrough : out.write(" ts")
+            if cell.style.dim : out.write(" td")
+            out.write("\">")
+            write_xml_escaped(out, sym)
+            out.write("</text>")
+            col++
+        }
+        row++
+    }
+
+    // Optional hardware cursor bar/block indicator
+    if opts.cursor_x >= 0 && opts.cursor_y >= 0 {
+        let cx = opts.cursor_x.to(uint)
+        let cy = opts.cursor_y.to(uint)
+        if cx < buf.width && cy < buf.height {
+            out.write("\n<rect x=\"")
+            write_u(out, pad_x + cx * cell_w)
+            out.write("\" y=\"")
+            write_u(out, pad_top + cy * cell_h + 2)
+            out.write("\" width=\"3\" height=\"28\" fill=\"#f5e0dc\"/>")
+        }
+    }
+
+    out.write("\n</svg>\n")
+    return out.into_string()
+}

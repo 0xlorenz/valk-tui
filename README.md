@@ -2,6 +2,10 @@
 
 Pure-Valk terminal UI library built on top of stdlib `valk.ansi` — with cross-platform raw mode, ANSI/xterm/kitty input & focus parsing, inline and fullscreen viewports, DEC 2026 flicker-free double-buffered diffed rendering, color profile downgrading, rich-text `Span`/`Line` styling, a zero-alloc flex & 2D grid layout engine, a full widget & charting suite, built-in themes, and deterministic headless `TestTerminal` / `TestBackend` snapshot testing.
 
+**[Step-by-Step Guide & Visual Widget Gallery (GitHub Pages)](https://0xlorenz.github.io/valk-tui/)**
+
+![valk-tui dashboard preview](site/images/tutorial-06-complete.svg)
+
 Requires Valk 0.12.0 or newer.
 
 ## Install
@@ -138,7 +142,7 @@ Generated API reference is available in [docs/api.md](docs/api.md) and [docs/api
 
 ## Development
 
-`make test` runs the test suite, `make lint` runs the linter with `--deny-warnings`, `make example` builds and runs the example, and `make docs` regenerates the API documentation.
+`make test` runs the test suite, `make lint` runs the linter with `--deny-warnings`, `make example` builds and runs the example, `make docs` regenerates the API documentation, `make site-images` regenerates all tutorial & gallery SVG screenshots headlessly from `tools/site_gen`, and `make site-serve` previews the GitHub Pages site locally at `http://localhost:8000`.
 
 ## License
 

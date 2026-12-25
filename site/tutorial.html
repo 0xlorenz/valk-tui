@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Step-by-Step Guide — valk-tui</title>
+  <meta name="description" content="Build a complete terminal UI app in Valk step by step, with a rendered terminal screenshot and code for every step." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">&gt;_</span>
+          <span>valk-tui</span>
+          <span class="brand-ver">v0.12</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview</a>
+        <a href="tutorial.html" class="active">Tutorial</a>
+        <a href="gallery.html">Widgets</a>
+        <a href="https://github.com/0xlorenz/valk-tui" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a href="index.html">Overview &amp; Install</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Step-by-Step Guide</div>
+        <a href="#setup" class="active"><span class="step-n">0</span> Project Setup</a>
+        <a href="#step-1"><span class="step-n">1</span> Hello, Terminal</a>
+        <a href="#step-2"><span class="step-n">2</span> Layouts &amp; Themes</a>
+        <a href="#step-3"><span class="step-n">3</span> Interactive List</a>
+        <a href="#step-4"><span class="step-n">4</span> Dashboard &amp; Charts</a>
+        <a href="#step-5"><span class="step-n">5</span> Inputs &amp; Modals</a>
+        <a href="#step-6"><span class="step-n">6</span> Complete App</a>
+        <a href="#testing"><span class="step-n">7</span> Headless Testing</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Widget Gallery</div>
+        <a href="gallery.html#blocks">Block &amp; Borders</a>
+        <a href="gallery.html#layout">Layout &amp; Grid</a>
+        <a href="gallery.html#paragraph">Paragraph &amp; Rich Text</a>
+        <a href="gallery.html#list">List &amp; Scrollbar</a>
+        <a href="gallery.html#table">Table</a>
+        <a href="gallery.html#gauges">Gauges &amp; Spinners</a>
+        <a href="gallery.html#charts">Charts &amp; Sparklines</a>
+        <a href="gallery.html#canvas">Canvas</a>
+        <a href="gallery.html#inputs">TextInput &amp; TextArea</a>
+        <a href="gallery.html#tree">TreeView</a>
+        <a href="gallery.html#overlays">Modals, Toasts &amp; Bar</a>
+        <a href="gallery.html#themes">Built-in Themes</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Reference</div>
+        <a href="https://github.com/0xlorenz/valk-tui/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-tui" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">STEP-BY-STEP GUIDE</div>
+          <h1>Building a TUI App from Scratch</h1>
+          <p>
+            Follow Steps 0 through 7 in order to build <strong>PulseOps</strong>, a multi-panel terminal monitor.
+            Each step shows the rendered terminal output first, followed by the exact Valk code that produces it.
+          </p>
+        </div>
+
+        <!-- STEP 0 -->
+        <section id="setup" class="doc-section">
+          <span class="step-label">STEP 0</span>
+          <div class="section-heading">
+            <h2>Project Setup</h2>
+          </div>
+          <p>Create a new folder, install <code>valk-tui</code>, and run your app whenever you update <code>main.valk</code>:</p>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>mkdir pulseops &amp;&amp; cd pulseops &amp;&amp; vman install github.com/0xlorenz/valk-tui</span>
+            <button type="button" class="copy-btn" data-copy="mkdir pulseops && cd pulseops && vman install github.com/0xlorenz/valk-tui">Copy</button>
+          </div>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>valk build . --run</span>
+            <button type="button" class="copy-btn" data-copy="valk build . --run">Copy</button>
+          </div>
+        </section>
+
+        <!-- STEP 1 -->
+        <section id="step-1" class="doc-section">
+          <span class="step-label">STEP 1</span>
+          <div class="section-heading">
+            <h2>Hello, Terminal</h2>
+          </div>
+          <p>
+            Start by rendering a single <code>Paragraph</code> wrapped in a rounded <code>Block</code>.
+            <code>tui.run_loop()</code> automatically enters raw mode, switches to the alternate screen, and restores the terminal when you press <code>q</code> or <code>Ctrl+C</code>.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/tutorial-01-hello.svg" alt="Step 1 output: Rounded cyan block containing Hello Terminal text" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Output of Step 1</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>main.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use tui
+
+fn main() {
+    let term = tui.Terminal.stdio()
+
+    tui.run_loop(
+        term,
+        fn(event: tui.Event) bool {
+            let key = event.as_key()
+            if isset(key) {
+                if key.is_char("q") || key.is_ctrl('c') : return false
+            }
+            return true
+        },
+        fn(frame: tui.Frame) {
+            let block = tui.Block {
+                title: " PulseOps — Step 1 "
+                title_style: tui.Style.default().with_fg(tui.Color.cyan()).with_bold()
+                borders: .rounded
+                border_style: tui.Style.default().with_fg(tui.Color.cyan())
+                padding: tui.Padding.xy(2, 1)
+            }
+            let body = tui.Paragraph {
+                text: "Hello, Terminal!\n\nWelcome to valk-tui — a pure-Valk terminal UI library.\nPress q or Ctrl+C to exit."
+                wrap: true
+                block: block
+            }
+            frame.render(body, frame.area)
+        }
+    ) ! panic(E.message)
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 2 -->
+        <section id="step-2" class="doc-section">
+          <span class="step-label">STEP 2</span>
+          <div class="section-heading">
+            <h2>Layouts, Rich Text &amp; Themes</h2>
+          </div>
+          <p>
+            Split <code>frame.area</code> into a header, body, and footer with <code>Layout.vertical()</code>, then split the body into two columns with <code>Layout.horizontal()</code>.
+            Apply <code>tui.Theme.catppuccin_mocha()</code> for consistent colors and compose colored text segments with <code>Line</code>.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/tutorial-02-layout.svg" alt="Step 2 output: Header, two-column split with Services and Inspector, and footer" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Output of Step 2</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>view() in Step 2</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let theme = tui.Theme.catppuccin_mocha()
+frame.buffer.fill(frame.area, " ", theme.base_style())
+
+// Vertical split: 3-row header, flexible middle, 1-row footer
+let rows = tui.Layout.vertical(Array[tui.Constraint]{
+    tui.Constraint.fixed(3),
+    tui.Constraint.fill(1),
+    tui.Constraint.fixed(1)
+}).split(frame.area)
+
+let header = tui.Paragraph.from_lines(Array[tui.Line]{
+    tui.Line.new().push(" PulseOps ", theme.primary_style()).push(" v1.0 ", theme.muted_style()).push(" ● production-eu-west ", theme.success_style().with_bold())
+})
+header.block = theme.block(" Cluster ", true)
+frame.render(header, rows[0])
+
+// Horizontal split inside the middle row with a 1-column gap
+let cols = tui.Layout.horizontal(Array[tui.Constraint]{
+    tui.Constraint.percent(42),
+    tui.Constraint.fill(1)
+}).with_gap(1).split(rows[1])
+
+let sidebar = tui.Paragraph.from_lines(Array[tui.Line]{
+    tui.Line.new().push("• ", theme.success_style()).push("api-gateway", theme.base_style()),
+    tui.Line.new().push("• ", theme.success_style()).push("auth-service", theme.base_style()),
+    tui.Line.new().push("• ", theme.warning_style()).push("billing-worker", theme.base_style()),
+    tui.Line.new().push("• ", theme.success_style()).push("search-index", theme.base_style()),
+    tui.Line.new().push("• ", theme.info_style()).push("event-stream", theme.base_style())
+})
+sidebar.block = theme.block(" Services ", true)
+frame.render(sidebar, cols[0])
+
+let detail = tui.Paragraph.from_lines(Array[tui.Line]{
+    tui.Line.new().push("Service:  ", theme.muted_style()).push("api-gateway", theme.primary_style()),
+    tui.Line.new().push("Status:   ", theme.muted_style()).push("Healthy (3/3 pods)", theme.success_style().with_bold()),
+    tui.Line.new().push("Latency:  ", theme.muted_style()).push("12ms p99", theme.info_style())
+})
+detail.wrap = true
+detail.block = theme.block(" Inspector ", false)
+frame.render(detail, cols[1])
+
+let footer = tui.Paragraph {
+    text: " Layout: fixed(3) + fill(1) [42% | fill(1)] + fixed(1)  |  Theme: catppuccin_mocha"
+    style: theme.status_style()
+}
+frame.render(footer, rows[2])</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 3 -->
+        <section id="step-3" class="doc-section">
+          <span class="step-label">STEP 3</span>
+          <div class="section-heading">
+            <h2>Interactive List &amp; the <code>App</code> Loop</h2>
+          </div>
+          <p>
+            Move state into a class implementing <code>tui.App</code>. Handle arrow keys and <code>j</code>/<code>k</code> in <code>update()</code> to move selection inside a <code>List</code>, and update the right-hand detail panel in <code>view()</code>.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/tutorial-03-interactive.svg" alt="Step 3 output: Interactive service list with billing-worker selected and matching detail pane" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Output of Step 3 after pressing ↓ twice</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>main.valk — Step 3</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use tui
+
+class PulseApp is tui.App {
+    theme: tui.Theme
+    services: tui.List
+    descriptions: Array[String]
+
+    static fn new() PulseApp {
+        let theme = tui.Theme.catppuccin_mocha()
+        let services = tui.List {
+            items: Array[String]{
+                "api-gateway      [healthy]",
+                "auth-service     [healthy]",
+                "billing-worker   [degraded]",
+                "search-index     [healthy]",
+                "event-stream     [healthy]"
+            }
+            selected: 0
+            style: theme.base_style()
+            highlight_style: theme.highlight_style()
+            highlight_symbol: "▶ "
+            block: theme.block(" Services (↑/↓) ", true)
+        }
+        return PulseApp {
+            theme: theme
+            services: services
+            descriptions: Array[String]{
+                "Edge ingress proxy handling TLS termination and rate limiting.",
+                "JWT issuer and OAuth2 session validator backed by Redis.",
+                "Stripe webhook &amp; invoice retry queue processor.\nReplicas: 2/3  •  Queue depth: 184  •  P99: 182ms (degraded!)",
+                "Full-text document indexer and query shard router.",
+                "Kafka consumer fan-out worker for real-time analytics."
+            }
+        }
+    }
+
+    + fn update(event: tui.Event) bool {
+        let key = event.as_key()
+        if isset(key) {
+            if key.is_char("q") || key.is_ctrl('c') : return false
+            if key.key == .down || key.is_char("j") : this.services.select_next()
+            if key.key == .up || key.is_char("k") : this.services.select_prev()
+        }
+        return true
+    }
+
+    + fn view(frame: tui.Frame) {
+        frame.buffer.fill(frame.area, " ", this.theme.base_style())
+        let rows = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fill(1),
+            tui.Constraint.fixed(1)
+        }).split(frame.area)
+
+        let cols = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.percent(48),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(rows[0])
+
+        frame.render(this.services, cols[0])
+
+        let idx = this.services.selected ?? 0
+        let detail = tui.Paragraph.new(this.descriptions[idx])
+        detail.wrap = true
+        detail.block = this.theme.block(" Service Details ", false)
+        frame.render(detail, cols[1])
+
+        let bar = tui.StatusBar {
+            hints: Array[tui.KeyHint]{
+                tui.KeyHint.new("↑/↓", "Navigate"),
+                tui.KeyHint.new("j/k", "Vim move"),
+                tui.KeyHint.new("q", "Quit")
+            }
+            right: "Interactive App loop "
+            style: this.theme.status_style()
+            key_style: this.theme.primary_style()
+            desc_style: tui.Style { fg: this.theme.muted }
+        }
+        frame.render(bar, rows[1])
+    }
+}
+
+fn main() {
+    let term = tui.Terminal.stdio()
+    let app = PulseApp.new()
+    tui.run_app(term, app) ! panic(E.message)
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 4 -->
+        <section id="step-4" class="doc-section">
+          <span class="step-label">STEP 4</span>
+          <div class="section-heading">
+            <h2>Tabs, Gauges, Braille Chart &amp; Table</h2>
+          </div>
+          <p>
+            Add a <code>Tabs</code> navigation bar at the top, stack <code>Gauge</code> and <code>Sparkline</code> metrics beside a multi-series Braille <code>Chart</code>, and place a zebra-striped <code>Table</code> with a sticky footer below.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/tutorial-04-dashboard.svg" alt="Step 4 output: PulseOps Dashboard with Tabs, Gauges, Sparkline, Braille Chart, and Table" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Output of Step 4</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Key widgets in Step 4</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let cpu = tui.Gauge {
+    ratio: 0.68
+    label: "CPU 68%"
+    style: theme.base_style()
+    gauge_style: tui.Style { fg: theme.success }
+    block: theme.block(" Compute ", false)
+}
+
+let spark = tui.Sparkline {
+    data: Array[uint]{ 18, 24, 30, 22, 40, 52, 48, 65, 72, 60, 55, 68, 84, 79, 64 }
+    style: tui.Style { fg: theme.secondary }
+    block: theme.block(" Requests / sec ", false)
+}
+
+let chart = tui.Chart {
+    datasets: Array[tui.Dataset]{
+        tui.Dataset.new("p50", Array[tui.Point]{
+            tui.Point.new(0.0, 12.0), tui.Point.new(2.0, 14.0),
+            tui.Point.new(4.0, 22.0), tui.Point.new(6.0, 24.0), tui.Point.new(8.0, 17.0)
+        }, tui.Style { fg: theme.success }),
+        tui.Dataset.new("p99", Array[tui.Point]{
+            tui.Point.new(0.0, 32.0), tui.Point.new(2.0, 44.0),
+            tui.Point.new(4.0, 58.0), tui.Point.new(6.0, 74.0), tui.Point.new(8.0, 52.0)
+        }, tui.Style { fg: theme.warning })
+    }
+    x_axis: tui.Axis { labels: Array[String]{ "-8m", "-4m", "now" }, style: theme.muted_style() }
+    y_axis: tui.Axis { min: 0.0, max: 80.0, labels: Array[String]{ "0ms", "40", "80" }, style: theme.muted_style() }
+    style: theme.base_style()
+    block: theme.block(" Latency (ms) ", true)
+}
+
+let table = tui.Table {
+    headers: Array[String]{ "Endpoint", "RPS", "P99", "Errors", "Status" }
+    rows: Array[Array[String]]{
+        Array[String]{ "GET  /v1/users", "1,420", "12ms", "0.01%", "200 OK" },
+        Array[String]{ "POST /v1/orders", "384", "28ms", "0.04%", "201 OK" },
+        Array[String]{ "GET  /v1/search", "910", "45ms", "0.02%", "200 OK" },
+        Array[String]{ "POST /v1/billing", "92", "182ms", "2.40%", "503 WARN" }
+    }
+    footer: Array[String]{ "TOTAL (4 routes)", "2,806", "67ms", "0.62%", "3/4 OK" }
+    widths: Array[tui.Constraint]{
+        tui.Constraint.fill(3), tui.Constraint.fixed(8),
+        tui.Constraint.fixed(7), tui.Constraint.fixed(8), tui.Constraint.fixed(10)
+    }
+    column_alignments: Array[tui.Alignment]{ .left, .right, .right, .right, .right }
+    selected: 3
+    header_style: theme.primary_style()
+    alt_row_style: theme.surface_style()
+    highlight_style: tui.Style { fg: theme.selection_fg, bg: theme.warning, bold: true }
+    block: theme.block(" Live Traffic ", false)
+}</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Live updates:</strong> Pass <code>tui.AppOptions { tick_ms: 250 }</code> to <code>run_app()</code>, then handle <code>if event.is_tick</code> inside <code>update()</code> to animate gauges, charts, and spinners.
+          </div>
+        </section>
+
+        <!-- STEP 5 -->
+        <section id="step-5" class="doc-section">
+          <span class="step-label">STEP 5</span>
+          <div class="section-heading">
+            <h2>Search Input, Confirmation Modals &amp; Toasts</h2>
+          </div>
+          <p>
+            Add a bottom <code>TextInput</code> for filtering, a centered <code>Confirm</code> modal for destructive actions (rendered last so it dims the background), and a corner <code>ToastManager</code> for non-blocking notifications.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/tutorial-05-overlays.svg" alt="Step 5 output: Dimmed workspace behind Restart Service confirmation modal with Warning toast and Search TextInput" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Output of Step 5</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Routing modal &amp; toast events</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Inside update(event): let an open modal handle keys first
+let modal = this.confirm
+if isset(modal) {
+    let key = event.as_key()
+    if isset(key) {
+        let decision = modal.handle_key(key)
+        if isset(decision) {
+            if decision : this.toasts.success("billing-worker restarted")
+            this.confirm = null
+        }
+    }
+    return true
+}
+
+// Advance toast timers on every tick
+if event.is_tick {
+    this.toasts.tick(250)
+}
+
+// Inside view(frame): render overlays LAST
+let active_modal = this.confirm
+if isset(active_modal) {
+    frame.render(active_modal, frame.area)
+}
+frame.render(this.toasts, frame.area)</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 6 -->
+        <section id="step-6" class="doc-section">
+          <span class="step-label">STEP 6</span>
+          <div class="section-heading">
+            <h2>Complete App &amp; Runtime Theme Switching</h2>
+          </div>
+          <p>
+            Bring everything together with a live <code>Spinner</code>, a <code>Scrollbar</code> beside the service list, a regional <code>BarChart</code>, and a <code>t</code> shortcut that switches between built-in <code>Theme</code> presets at runtime.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/tutorial-06-complete.svg" alt="Step 6 output: Complete PulseOps application in Tokyo Night theme" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Finished PulseOps dashboard using <code>Theme.tokyo_night()</code></span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Theme switching &amp; AppOptions</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">fn theme_by_index(idx: uint) tui.Theme {
+    let i = idx % 6
+    if i == 0 : return tui.Theme.tokyo_night()
+    if i == 1 : return tui.Theme.catppuccin_mocha()
+    if i == 2 : return tui.Theme.dracula()
+    if i == 3 : return tui.Theme.nord()
+    if i == 4 : return tui.Theme.dark()
+    return tui.Theme.light()
+}
+
+fn main() {
+    let term = tui.Terminal.stdio()
+    let app = PulseOpsApp.new()
+    tui.run_app(term, app, tui.AppOptions {
+        tick_ms: 250
+        manage_terminal: true
+        mouse: true
+    }) ! panic("TUI error: " + E.message)
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 7 -->
+        <section id="testing" class="doc-section">
+          <span class="step-label">STEP 7</span>
+          <div class="section-heading">
+            <h2>Headless Testing with <code>TestBackend</code></h2>
+          </div>
+          <p>
+            Test your entire <code>App</code> deterministically in CI without a TTY by injecting raw key sequences into <code>TestBackend</code> and inspecting the rendered buffer:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>tests/pulseops.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use tui
+
+test "Down arrow moves service selection and updates detail pane" {
+    let backend = tui.TestBackend.new(76, 15)
+    backend.push_input("\x1b[B\x1b[B") // Down, Down
+    let term = tui.Terminal.new(backend)
+    let app = PulseApp.new()
+
+    tui.run_app(term, app, tui.AppOptions {
+        manage_terminal: false
+        max_iterations: 4
+    }) ! panic(E.message)
+
+    assert(app.services.selected == 2)
+    let screen = term.buffer.to_plain_string()
+    assert(screen.contains("billing-worker"))
+    assert(screen.contains("DEGRADED"))
+}</code></pre>
+          </div>
+
+          <div class="page-pager">
+            <a href="index.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Overview &amp; Install</span>
+            </a>
+            <a href="gallery.html" class="pager-link next">
+              <span class="pager-dir">Next &rarr;</span>
+              <span class="pager-title">Widget &amp; Theme Gallery</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

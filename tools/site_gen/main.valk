@@ -1,0 +1,1188 @@
+use valk.fs
+use tui
+
+class CursorBox {
+    x: int (-1)
+    y: int (-1)
+}
+
+fn save_svg(dir: String, name: String, buf: tui.Buffer, opts: SvgOptions) {
+    let svg = render_buffer_to_svg(buf, opts)
+    let path = fs.add(dir, name)
+    fs.write(path, svg) ! panic("Failed to write " + path)
+    println("  wrote " + path + " (" + buf.width.to(String) + "x" + buf.height.to(String) + ")")
+}
+
+fn render_frame(w: uint, h: uint, draw_fn: local fn(tui.Frame)()) tui.Buffer {
+    let backend = tui.TestBackend.new(w, h)
+    let term = tui.Terminal.new(backend)
+    term.draw(draw_fn) ! panic(E.message)
+    return term.buffer
+}
+
+// ============================================================================
+// TUTORIAL STEPS (Building "PulseOps" step by step)
+// ============================================================================
+
+fn gen_tutorial_01_hello(dir: String) {
+    let buf = render_frame(64, 11, fn(frame: tui.Frame) {
+        let block = tui.Block {
+            title: " PulseOps — Step 1 "
+            title_style: tui.Style.default().with_fg(tui.Color.cyan()).with_bold()
+            borders: .rounded
+            border_style: tui.Style.default().with_fg(tui.Color.cyan())
+            padding: tui.Padding.xy(2, 1)
+        }
+        let body = tui.Paragraph {
+            text: "Hello, Terminal!\n\nWelcome to valk-tui — a pure-Valk terminal UI library.\nPress q or Ctrl+C to exit."
+            wrap: true
+            block: block
+        }
+        frame.render(body, frame.area)
+    })
+    save_svg(dir, "tutorial-01-hello.svg", buf, SvgOptions { title: "step-01: hello.valk" })
+}
+
+fn gen_tutorial_02_layout(dir: String) {
+    let theme = tui.Theme.catppuccin_mocha()
+    let buf = render_frame(74, 16, fn(frame: tui.Frame) {
+        frame.buffer.fill(frame.area, " ", theme.base_style())
+
+        let rows = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fixed(3),
+            tui.Constraint.fill(1),
+            tui.Constraint.fixed(1)
+        }).split(frame.area)
+
+        let header = tui.Paragraph.from_lines(Array[tui.Line]{
+            tui.Line.new().push(" PulseOps ", theme.primary_style()).push(" v1.0 ", theme.muted_style()).push(" ● production-eu-west ", theme.success_style().with_bold())
+        })
+        header.block = theme.block(" Cluster ", true)
+        frame.render(header, rows[0])
+
+        let cols = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.percent(42),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(rows[1])
+
+        let sidebar = tui.Paragraph.from_lines(Array[tui.Line]{
+            tui.Line.new().push("• ", theme.success_style()).push("api-gateway", theme.base_style()),
+            tui.Line.new().push("• ", theme.success_style()).push("auth-service", theme.base_style()),
+            tui.Line.new().push("• ", theme.warning_style()).push("billing-worker", theme.base_style()),
+            tui.Line.new().push("• ", theme.success_style()).push("search-index", theme.base_style()),
+            tui.Line.new().push("• ", theme.info_style()).push("event-stream", theme.base_style())
+        })
+        sidebar.block = theme.block(" Services ", true)
+        frame.render(sidebar, cols[0])
+
+        let detail = tui.Paragraph.from_lines(Array[tui.Line]{
+            tui.Line.new().push("Service:  ", theme.muted_style()).push("api-gateway", theme.primary_style()),
+            tui.Line.new().push("Status:   ", theme.muted_style()).push("Healthy (3/3 pods)", theme.success_style().with_bold()),
+            tui.Line.new().push("Latency:  ", theme.muted_style()).push("12ms p99", theme.info_style()),
+            tui.Line.raw(""),
+            tui.Line.new().push("Tip: ", theme.warning_style().with_bold()).push("Split any Rect with Layout.vertical & Layout.horizontal.", theme.base_style())
+        })
+        detail.wrap = true
+        detail.block = theme.block(" Inspector ", false)
+        frame.render(detail, cols[1])
+
+        let footer = tui.Paragraph {
+            text: " Layout: fixed(3) + fill(1) [42% | fill(1)] + fixed(1)  |  Theme: catppuccin_mocha"
+            style: theme.status_style()
+        }
+        frame.render(footer, rows[2])
+    })
+    save_svg(dir, "tutorial-02-layout.svg", buf, SvgOptions {
+        title: "step-02: layout.valk"
+        default_bg: Rgb { r: 30, g: 30, b: 46 }
+    })
+}
+
+class Step3App is tui.App {
+    theme: tui.Theme
+    services: tui.List
+    descriptions: Array[String]
+
+    static fn new() Step3App {
+        let theme = tui.Theme.catppuccin_mocha()
+        let services = tui.List {
+            items: Array[String]{
+                "api-gateway      [healthy]",
+                "auth-service     [healthy]",
+                "billing-worker   [degraded]",
+                "search-index     [healthy]",
+                "event-stream     [healthy]"
+            }
+            selected: 0
+            style: theme.base_style()
+            highlight_style: theme.highlight_style()
+            highlight_symbol: "▶ "
+            block: theme.block(" Services (↑/↓) ", true)
+        }
+        return Step3App {
+            theme: theme
+            services: services
+            descriptions: Array[String]{
+                "Edge ingress proxy handling TLS termination and rate limiting.\nReplicas: 3/3  •  RPS: 1,420  •  P99: 12ms",
+                "JWT issuer and OAuth2 session validator backed by Redis.\nReplicas: 2/2  •  RPS: 840   •  P99: 9ms",
+                "Stripe webhook & invoice retry queue processor.\nReplicas: 2/3  •  Queue depth: 184  •  P99: 182ms (degraded!)",
+                "Full-text document indexer and query shard router.\nReplicas: 4/4  •  RPS: 910   •  P99: 34ms",
+                "Kafka consumer fan-out worker for real-time analytics.\nReplicas: 3/3  •  Lag: 12ms  •  Throughput: 14.2k msg/s"
+            }
+        }
+    }
+
+    + fn update(event: tui.Event) bool {
+        let key = event.as_key()
+        if isset(key) {
+            if key.is_char("q") || key.is_ctrl('c') : return false
+            if key.key == .down || key.is_char("j") : this.services.select_next()
+            if key.key == .up || key.is_char("k") : this.services.select_prev()
+        }
+        return true
+    }
+
+    + fn view(frame: tui.Frame) {
+        frame.buffer.fill(frame.area, " ", this.theme.base_style())
+        let rows = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fill(1),
+            tui.Constraint.fixed(1)
+        }).split(frame.area)
+
+        let cols = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.percent(48),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(rows[0])
+
+        frame.render(this.services, cols[0])
+
+        let idx = this.services.selected ?? 0
+        let desc = idx < this.descriptions.length ? this.descriptions[idx] : ""
+        let is_deg = idx == 2
+        let status_lbl = is_deg ? "DEGRADED — 1 pod restarting" : "HEALTHY — all checks passing"
+        let status_st = is_deg ? this.theme.warning_style().with_bold() : this.theme.success_style().with_bold()
+
+        let detail = tui.Paragraph.from_lines(Array[tui.Line]{
+            tui.Line.new().push("Selected: ", this.theme.muted_style()).push(this.services.items[idx], this.theme.primary_style()),
+            tui.Line.new().push("Health:   ", this.theme.muted_style()).push(status_lbl, status_st),
+            tui.Line.raw(""),
+            tui.Line.raw(desc)
+        })
+        detail.wrap = true
+        let blk = this.theme.block(" Service Details ", false)
+        blk.padding = tui.Padding.xy(1, 0)
+        detail.block = blk
+        frame.render(detail, cols[1])
+
+        let bar = tui.StatusBar {
+            hints: Array[tui.KeyHint]{
+                tui.KeyHint.new("↑/↓", "Navigate"),
+                tui.KeyHint.new("j/k", "Vim move"),
+                tui.KeyHint.new("q", "Quit")
+            }
+            right: "Interactive App loop "
+            style: this.theme.status_style()
+            key_style: this.theme.primary_style()
+            desc_style: tui.Style { fg: this.theme.muted }
+        }
+        frame.render(bar, rows[1])
+    }
+}
+
+fn gen_tutorial_03_interactive(dir: String) {
+    // Run the real App loop headlessly with two Down-arrow keypresses!
+    let backend = tui.TestBackend.new(76, 15)
+    backend.push_input("\x1b[B\x1b[B") // Down, Down -> selects billing-worker
+    let term = tui.Terminal.new(backend)
+    let app = Step3App.new()
+    tui.run_app(term, app, tui.AppOptions {
+        manage_terminal: false
+        max_iterations: 4
+    }) ! panic(E.message)
+    save_svg(dir, "tutorial-03-interactive.svg", term.buffer, SvgOptions {
+        title: "step-03: interactive.valk (after ↓ ↓)"
+        default_bg: Rgb { r: 30, g: 30, b: 46 }
+    })
+}
+
+fn gen_tutorial_04_dashboard(dir: String) {
+    let theme = tui.Theme.catppuccin_mocha()
+    let buf = render_frame(82, 23, fn(frame: tui.Frame) {
+        frame.buffer.fill(frame.area, " ", theme.base_style())
+
+        let rows = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fixed(3),
+            tui.Constraint.fixed(9),
+            tui.Constraint.fill(1),
+            tui.Constraint.fixed(1)
+        }).split(frame.area)
+
+        let tabs = tui.Tabs {
+            titles: Array[String]{ "Overview", "Endpoints", "Logs", "Topology" }
+            selected: 0
+            style: theme.muted_style()
+            highlight_style: theme.highlight_style()
+            divider: " │ "
+            block: theme.block(" PulseOps Dashboard ", true)
+        }
+        frame.render(tabs, rows[0])
+
+        let top_cols = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.percent(44),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(rows[1])
+
+        let left_stack = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fixed(3),
+            tui.Constraint.fixed(3),
+            tui.Constraint.fixed(3)
+        }).split(top_cols[0])
+
+        let cpu = tui.Gauge {
+            ratio: 0.68
+            label: "CPU 68%"
+            style: theme.base_style()
+            gauge_style: tui.Style { fg: theme.success }
+            block: theme.block(" Compute ", false)
+        }
+        frame.render(cpu, left_stack[0])
+
+        let mem = tui.Gauge {
+            ratio: 0.54
+            label: "MEM 8.6 / 16 GB"
+            style: theme.base_style()
+            gauge_style: tui.Style { fg: theme.accent }
+            block: theme.block(" Memory ", false)
+        }
+        frame.render(mem, left_stack[1])
+
+        let spark = tui.Sparkline {
+            data: Array[uint]{ 18, 24, 30, 22, 40, 52, 48, 65, 72, 60, 55, 68, 84, 79, 64, 58, 70, 88, 92, 76, 68, 74, 82, 78, 66, 72, 85, 80, 74, 69 }
+            style: tui.Style { fg: theme.secondary }
+            block: theme.block(" Requests / sec ", false)
+        }
+        frame.render(spark, left_stack[2])
+
+        let chart = tui.Chart {
+            datasets: Array[tui.Dataset]{
+                tui.Dataset.new("p50", Array[tui.Point]{
+                    tui.Point.new(0.0, 12.0), tui.Point.new(1.0, 15.0), tui.Point.new(2.0, 14.0),
+                    tui.Point.new(3.0, 18.0), tui.Point.new(4.0, 22.0), tui.Point.new(5.0, 19.0),
+                    tui.Point.new(6.0, 24.0), tui.Point.new(7.0, 21.0), tui.Point.new(8.0, 17.0)
+                }, tui.Style { fg: theme.success }),
+                tui.Dataset.new("p99", Array[tui.Point]{
+                    tui.Point.new(0.0, 32.0), tui.Point.new(1.0, 38.0), tui.Point.new(2.0, 44.0),
+                    tui.Point.new(3.0, 62.0), tui.Point.new(4.0, 58.0), tui.Point.new(5.0, 49.0),
+                    tui.Point.new(6.0, 74.0), tui.Point.new(7.0, 65.0), tui.Point.new(8.0, 52.0)
+                }, tui.Style { fg: theme.warning })
+            }
+            x_axis: tui.Axis { labels: Array[String]{ "-8m", "-4m", "now" }, style: theme.muted_style() }
+            y_axis: tui.Axis { min: 0.0, max: 80.0, labels: Array[String]{ "0ms", "40", "80" }, style: theme.muted_style() }
+            style: theme.base_style()
+            block: theme.block(" Latency (ms) ", true)
+        }
+        frame.render(chart, top_cols[1])
+
+        let table = tui.Table {
+            headers: Array[String]{ "Endpoint", "RPS", "P99", "Errors", "Status" }
+            rows: Array[Array[String]]{
+                Array[String]{ "GET  /v1/users", "1,420", "12ms", "0.01%", "200 OK" },
+                Array[String]{ "POST /v1/orders", "384", "28ms", "0.04%", "201 OK" },
+                Array[String]{ "GET  /v1/search", "910", "45ms", "0.02%", "200 OK" },
+                Array[String]{ "POST /v1/billing", "92", "182ms", "2.40%", "503 WARN" },
+                Array[String]{ "GET  /v1/health", "640", "3ms", "0.00%", "200 OK" }
+            }
+            footer: Array[String]{ "TOTAL (5 routes)", "3,446", "54ms", "0.49%", "4/5 OK" }
+            widths: Array[tui.Constraint]{
+                tui.Constraint.fill(3),
+                tui.Constraint.fixed(8),
+                tui.Constraint.fixed(7),
+                tui.Constraint.fixed(8),
+                tui.Constraint.fixed(10)
+            }
+            column_alignments: Array[tui.Alignment]{ .left, .right, .right, .right, .right }
+            selected: 3
+            style: theme.base_style()
+            header_style: theme.primary_style()
+            alt_row_style: theme.surface_style()
+            highlight_style: tui.Style { fg: theme.selection_fg, bg: theme.warning, bold: true }
+            footer_style: theme.muted_style().with_bold()
+            block: theme.block(" Live Traffic ", false)
+        }
+        frame.render(table, rows[2])
+
+        let status = tui.StatusBar {
+            hints: Array[tui.KeyHint]{
+                tui.KeyHint.new("Tab", "Switch view"),
+                tui.KeyHint.new("↑/↓", "Select row"),
+                tui.KeyHint.new("r", "Restart pod"),
+                tui.KeyHint.new("q", "Quit")
+            }
+            right: "● live 250ms "
+            style: theme.status_style()
+            key_style: theme.primary_style()
+            desc_style: tui.Style { fg: theme.muted }
+        }
+        frame.render(status, rows[3])
+    })
+    save_svg(dir, "tutorial-04-dashboard.svg", buf, SvgOptions {
+        title: "step-04: dashboard.valk"
+        default_bg: Rgb { r: 30, g: 30, b: 46 }
+    })
+}
+
+fn gen_tutorial_05_overlays(dir: String) {
+    let theme = tui.Theme.catppuccin_mocha()
+    let buf = render_frame(82, 22, fn(frame: tui.Frame) {
+        frame.buffer.fill(frame.area, " ", theme.base_style())
+
+        // Render underlying app first
+        let rows = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fixed(3),
+            tui.Constraint.fill(1),
+            tui.Constraint.fixed(3),
+            tui.Constraint.fixed(1)
+        }).split(frame.area)
+
+        let tabs = tui.Tabs {
+            titles: Array[String]{ "Overview", "Endpoints", "Logs" }
+            selected: 0
+            style: theme.muted_style()
+            highlight_style: theme.highlight_style()
+            block: theme.block(" PulseOps ", false)
+        }
+        frame.render(tabs, rows[0])
+
+        let list = tui.List {
+            items: Array[String]{
+                "api-gateway      3/3 pods   12ms",
+                "auth-service     2/2 pods    9ms",
+                "billing-worker   2/3 pods  182ms  [DEGRADED]",
+                "search-index     4/4 pods   34ms",
+                "event-stream     3/3 pods   14ms"
+            }
+            selected: 2
+            style: theme.base_style()
+            highlight_style: theme.highlight_style()
+            highlight_symbol: "▶ "
+            block: theme.block(" Services ", false)
+        }
+        frame.render(list, rows[1])
+
+        let filter = tui.TextInput.new("Filter services...")
+        filter.set_value("billing")
+        filter.style = theme.base_style()
+        filter.block = theme.block(" Search (/) ", false)
+        frame.render(filter, rows[2])
+
+        let status = tui.StatusBar {
+            hints: Array[tui.KeyHint]{
+                tui.KeyHint.new("y/Enter", "Confirm"),
+                tui.KeyHint.new("n/Esc", "Cancel")
+            }
+            right: "Modal active "
+            style: theme.status_style()
+            key_style: theme.primary_style()
+            desc_style: tui.Style { fg: theme.muted }
+        }
+        frame.render(status, rows[3])
+
+        // Render centered Confirm modal overlay with dimmed backdrop
+        let confirm = tui.Confirm.new(
+            " Restart Service ",
+            "Rolling-restart billing-worker (2/3 pods)?\nIn-flight webhooks will drain for up to 15s.",
+            "Restart",
+            "Cancel"
+        )
+        confirm.dialog.style = theme.surface_style()
+        confirm.dialog.border_style = tui.Style { fg: theme.warning }
+        confirm.dialog.title_style = tui.Style { fg: theme.warning, bold: true }
+        confirm.dialog.focused_button_style = tui.Style { fg: theme.selection_fg, bg: theme.warning, bold: true }
+        confirm.dialog.width = 50
+        confirm.dialog.height = 9
+        frame.render(confirm, frame.area)
+
+        // Toast notification in top-right corner
+        let toasts = tui.ToastManager.new(.top_right)
+        toasts.max_width = 34
+        let t = tui.Toast.warning("billing-worker p99 > 150ms")
+        t.style = theme.surface_style()
+        toasts.push(t)
+        frame.render(toasts, frame.area)
+    })
+    save_svg(dir, "tutorial-05-overlays.svg", buf, SvgOptions {
+        title: "step-05: overlays.valk (Confirm + Toast)"
+        default_bg: Rgb { r: 30, g: 30, b: 46 }
+    })
+}
+
+fn gen_tutorial_06_complete(dir: String) {
+    let theme = tui.Theme.tokyo_night()
+    let buf = render_frame(86, 25, fn(frame: tui.Frame) {
+        frame.buffer.fill(frame.area, " ", theme.base_style())
+
+        let rows = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fixed(3),
+            tui.Constraint.fill(1),
+            tui.Constraint.fixed(3),
+            tui.Constraint.fixed(1)
+        }).split(frame.area)
+
+        let top_cols = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.fill(1),
+            tui.Constraint.fixed(22)
+        }).split(rows[0])
+
+        let tabs = tui.Tabs {
+            titles: Array[String]{ "1 Overview", "2 Traffic", "3 Nodes", "4 Editor" }
+            selected: 0
+            style: theme.muted_style()
+            highlight_style: theme.highlight_style()
+            divider: " │ "
+            block: theme.block(" PulseOps — Production ", true)
+        }
+        frame.render(tabs, top_cols[0])
+
+        let spin_blk = theme.block(" Sync ", false)
+        frame.render(spin_blk, top_cols[1])
+        let spinner = tui.Spinner.dots("Streaming...")
+        spinner.frame_index = 3
+        spinner.style = tui.Style { fg: theme.success }
+        spinner.label_style = theme.base_style()
+        frame.render(spinner, spin_blk.inner(top_cols[1]))
+
+        let main_cols = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.fixed(31),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(rows[1])
+
+        // Left: Rich-styled service list + scrollbar
+        let fg_text = tui.Style { fg: theme.text }
+        let fg_muted = tui.Style { fg: theme.muted }
+        let list_items = Array[tui.Line]{
+            tui.Line.new().push("● ", theme.success_style()).push("api-gateway   ", fg_text).push("12ms", fg_muted),
+            tui.Line.new().push("● ", theme.success_style()).push("auth-service  ", fg_text).push(" 9ms", fg_muted),
+            tui.Line.new().push("▲ ", theme.warning_style()).push("billing-work  ", fg_text).push("98ms", theme.warning_style()),
+            tui.Line.new().push("● ", theme.success_style()).push("search-index  ", fg_text).push("34ms", fg_muted),
+            tui.Line.new().push("● ", theme.success_style()).push("event-stream  ", fg_text).push("14ms", fg_muted),
+            tui.Line.new().push("● ", theme.success_style()).push("cache-redis   ", fg_text).push(" 2ms", fg_muted),
+            tui.Line.new().push("● ", theme.info_style()).push("metrics-push  ", fg_text).push("18ms", fg_muted),
+            tui.Line.new().push("● ", theme.success_style()).push("cdn-edge-eu   ", fg_text).push(" 6ms", fg_muted)
+        }
+        let svc_list = tui.List.from_lines(list_items)
+        svc_list.selected = 2
+        svc_list.style = theme.base_style()
+        svc_list.highlight_style = theme.highlight_style()
+        svc_list.highlight_symbol = "▸ "
+        svc_list.block = theme.block(" Services (8) ", true)
+        frame.render(svc_list, main_cols[0])
+
+        let sb_area = tui.Rect.new(main_cols[0].right() - 1, main_cols[0].y + 1, 1, main_cols[0].height - 2)
+        let sb = tui.Scrollbar.vertical(14, 2)
+        sb.viewport_length = 8
+        sb.track_style = theme.muted_style()
+        sb.thumb_style = tui.Style { fg: theme.primary }
+        frame.render(sb, sb_area)
+
+        // Right: Gauges + Braille Chart + BarChart
+        let right_rows = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fixed(3),
+            tui.Constraint.fixed(9),
+            tui.Constraint.fill(1)
+        }).split(main_cols[1])
+
+        let gcols = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.percent(50),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(right_rows[0])
+
+        let g1 = tui.Gauge {
+            ratio: 0.62
+            label: "CPU 62%"
+            style: theme.base_style()
+            gauge_style: tui.Style { fg: theme.success }
+            block: theme.block(" CPU ", false)
+        }
+        let g2 = tui.Gauge {
+            ratio: 0.48
+            label: "RAM 48%"
+            style: theme.base_style()
+            gauge_style: tui.Style { fg: theme.accent }
+            block: theme.block(" Memory ", false)
+        }
+        frame.render(g1, gcols[0])
+        frame.render(g2, gcols[1])
+
+        let chart = tui.Chart {
+            datasets: Array[tui.Dataset]{
+                tui.Dataset.new("throughput", Array[tui.Point]{
+                    tui.Point.new(0.0, 28.0), tui.Point.new(1.0, 35.0), tui.Point.new(2.0, 42.0),
+                    tui.Point.new(3.0, 39.0), tui.Point.new(4.0, 56.0), tui.Point.new(5.0, 62.0),
+                    tui.Point.new(6.0, 58.0), tui.Point.new(7.0, 74.0), tui.Point.new(8.0, 69.0),
+                    tui.Point.new(9.0, 78.0), tui.Point.new(10.0, 82.0)
+                }, tui.Style { fg: theme.secondary }),
+                tui.Dataset.new("errors", Array[tui.Point]{
+                    tui.Point.new(0.0, 4.0), tui.Point.new(1.0, 5.0), tui.Point.new(2.0, 6.0),
+                    tui.Point.new(3.0, 14.0), tui.Point.new(4.0, 9.0), tui.Point.new(5.0, 6.0),
+                    tui.Point.new(6.0, 5.0), tui.Point.new(7.0, 7.0), tui.Point.new(8.0, 4.0),
+                    tui.Point.new(9.0, 3.0), tui.Point.new(10.0, 3.0)
+                }, tui.Style { fg: theme.error })
+            }
+            x_axis: tui.Axis { labels: Array[String]{ "10m", "5m", "now" }, style: theme.muted_style() }
+            y_axis: tui.Axis { min: 0.0, max: 100.0, labels: Array[String]{ "0", "50", "100" }, style: theme.muted_style() }
+            style: theme.base_style()
+            block: theme.block(" Cluster Throughput ", false)
+        }
+        frame.render(chart, right_rows[1])
+
+        let bars = tui.BarChart {
+            bars: Array[tui.Bar]{
+                tui.Bar.new("eu-1", 84, tui.Style { fg: theme.primary }),
+                tui.Bar.new("eu-2", 72, tui.Style { fg: theme.secondary }),
+                tui.Bar.new("us-1", 95, tui.Style { fg: theme.success }),
+                tui.Bar.new("us-2", 61, tui.Style { fg: theme.accent }),
+                tui.Bar.new("ap-1", 48, tui.Style { fg: theme.warning })
+            }
+            bar_width: 6
+            bar_gap: 2
+            style: theme.base_style()
+            label_style: theme.muted_style()
+            value_style: theme.base_style().with_bold()
+            block: theme.block(" Region Load (RPS x10) ", false)
+        }
+        frame.render(bars, right_rows[2])
+
+        // Filter input
+        let search = tui.TextInput.new("Type to filter services...")
+        search.set_value("region:eu")
+        search.style = theme.base_style()
+        search.block = theme.block(" Filter (/) ", false)
+        frame.render(search, rows[2])
+
+        // Status bar
+        let status = tui.StatusBar {
+            hints: Array[tui.KeyHint]{
+                tui.KeyHint.new("Tab", "View"),
+                tui.KeyHint.new("↑/↓", "Select"),
+                tui.KeyHint.new("t", "Theme"),
+                tui.KeyHint.new("r", "Restart"),
+                tui.KeyHint.new("q", "Quit")
+            }
+            right: "tokyo_night • 86x25 "
+            style: theme.status_style()
+            key_style: theme.primary_style()
+            desc_style: tui.Style { fg: theme.muted }
+        }
+        frame.render(status, rows[3])
+
+        // Success toast anchored cleanly in the bottom-right corner of the main workspace
+        let toasts = tui.ToastManager.new(.bottom_right)
+        toasts.max_width = 32
+        let ok_t = tui.Toast.success("billing-worker restarted")
+        ok_t.style = theme.surface_style()
+        toasts.push(ok_t)
+        frame.render(toasts, rows[1])
+    })
+    save_svg(dir, "tutorial-06-complete.svg", buf, SvgOptions {
+        title: "pulseops — valk build ./pulseops --run"
+        default_bg: Rgb { r: 26, g: 27, b: 38 }
+    })
+}
+
+// ============================================================================
+// WIDGET & THEME GALLERY
+// ============================================================================
+
+fn gen_widget_blocks(dir: String) {
+    let buf = render_frame(74, 14, fn(frame: tui.Frame) {
+        let grid = tui.Grid.new(
+            Array[tui.Constraint]{ tui.Constraint.fill(1), tui.Constraint.fill(1) },
+            Array[tui.Constraint]{ tui.Constraint.fill(1), tui.Constraint.fill(1), tui.Constraint.fill(1) }
+        ).with_gap(1).split(frame.area)
+
+        let b1 = tui.Block {
+            title: " plain "
+            borders: .plain
+            border_style: tui.Style.default().with_fg(tui.Color.cyan())
+            bottom_title: " bottom "
+            bottom_title_alignment: .right
+        }
+        let b2 = tui.Block {
+            title_line: tui.Line.new().push(" ★ ", tui.Style.default().with_fg(tui.Color.yellow())).push("rounded ", tui.Style.default().with_fg(tui.Color.magenta()).with_bold())
+            borders: .rounded
+            border_style: tui.Style.default().with_fg(tui.Color.magenta())
+        }
+        let b3 = tui.Block {
+            title: " double "
+            title_alignment: .center
+            borders: .double
+            border_style: tui.Style.default().with_fg(tui.Color.blue())
+        }
+        let b4 = tui.Block {
+            title: " thick "
+            borders: .thick
+            border_style: tui.Style.default().with_fg(tui.Color.green())
+        }
+        let b5 = tui.Block {
+            title: " dashed "
+            borders: .dashed
+            border_style: tui.Style.default().with_fg(tui.Color.yellow())
+        }
+        let b6 = tui.Block {
+            title: " ascii "
+            borders: .ascii
+            border_style: tui.Style.default().with_fg(tui.Color.white())
+        }
+
+        frame.render(tui.Paragraph { text: "Single-line box\nwith bottom title", block: b1 }, grid[0][0])
+        frame.render(tui.Paragraph { text: "Smooth corners &\nrich Line title", block: b2 }, grid[0][1])
+        frame.render(tui.Paragraph { text: "Double stroke\ncentered title", block: b3 }, grid[0][2])
+        frame.render(tui.Paragraph { text: "Heavy borders\nfor active focus", block: b4 }, grid[1][0])
+        frame.render(tui.Paragraph { text: "Dashed outline\nfor drop zones", block: b5 }, grid[1][1])
+        frame.render(tui.Paragraph { text: "Legacy terminal\nASCII fallback", block: b6 }, grid[1][2])
+    })
+    save_svg(dir, "widget-blocks.svg", buf, SvgOptions { title: "Block — 6 border types & rich titles" })
+}
+
+fn gen_widget_layout_grid(dir: String) {
+    let buf = render_frame(74, 15, fn(frame: tui.Frame) {
+        let rows = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fixed(3),
+            tui.Constraint.fill(1),
+            tui.Constraint.fixed(3)
+        }).with_gap(1).split(frame.area)
+
+        frame.render(tui.Paragraph {
+            text: "fixed(3) — Top Header"
+            alignment: .center
+            block: tui.Block { borders: .rounded, border_style: tui.Style.default().with_fg(tui.Color.cyan()) }
+        }, rows[0])
+
+        let mid = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.percent(30),
+            tui.Constraint.fill(2),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(rows[1])
+
+        frame.render(tui.Paragraph {
+            text: "percent(30)\nSidebar"
+            alignment: .center
+            block: tui.Block { title: " Col 1 ", borders: .rounded, border_style: tui.Style.default().with_fg(tui.Color.magenta()) }
+        }, mid[0])
+        frame.render(tui.Paragraph {
+            text: "fill(2)\nMain Content\n(2/3 of remaining)"
+            alignment: .center
+            block: tui.Block { title: " Col 2 ", borders: .rounded, border_style: tui.Style.default().with_fg(tui.Color.green()) }
+        }, mid[1])
+        frame.render(tui.Paragraph {
+            text: "fill(1)\nAside"
+            alignment: .center
+            block: tui.Block { title: " Col 3 ", borders: .rounded, border_style: tui.Style.default().with_fg(tui.Color.yellow()) }
+        }, mid[2])
+
+        let flex_row = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.fixed(18),
+            tui.Constraint.fixed(18),
+            tui.Constraint.fixed(18)
+        }).with_flex(.space_between).split(rows[2])
+
+        frame.render(tui.Paragraph { text: "Flex", alignment: .center, block: tui.Block { borders: .plain, border_style: tui.Style.default().with_fg(tui.Color.blue()) } }, flex_row[0])
+        frame.render(tui.Paragraph { text: "space_between", alignment: .center, block: tui.Block { borders: .plain, border_style: tui.Style.default().with_fg(tui.Color.blue()) } }, flex_row[1])
+        frame.render(tui.Paragraph { text: "fixed(18)", alignment: .center, block: tui.Block { borders: .plain, border_style: tui.Style.default().with_fg(tui.Color.blue()) } }, flex_row[2])
+    })
+    save_svg(dir, "widget-layout-grid.svg", buf, SvgOptions { title: "Layout & Flex — constraint solver" })
+}
+
+fn gen_widget_paragraph(dir: String) {
+    let buf = render_frame(74, 13, fn(frame: tui.Frame) {
+        let cols = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.percent(50),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(frame.area)
+
+        let rich = tui.Paragraph.from_lines(Array[tui.Line]{
+            tui.Line.new().push("Bold ", tui.Style.default().with_bold().with_fg(tui.Color.cyan())).push("Italic ", tui.Style.default().with_italic().with_fg(tui.Color.magenta())).push("Underlined", tui.Style.default().with_underline().with_fg(tui.Color.green())),
+            tui.Line.new().push("Dim text ", tui.Style.default().with_dim()).push("Strikethrough", tui.Style.default().with_strikethrough().with_fg(tui.Color.red())),
+            tui.Line.raw(""),
+            tui.Line.new().push(" BADGE ", tui.Style.default().with_fg(tui.Color.black()).with_bg(tui.Color.cyan()).with_bold()).push(" ").push(" WARN ", tui.Style.default().with_fg(tui.Color.black()).with_bg(tui.Color.yellow()).with_bold()).push(" ").push(" ERR ", tui.Style.default().with_fg(tui.Color.black()).with_bg(tui.Color.red()).with_bold()),
+            tui.Line.raw(""),
+            tui.Line.new().push("Centered line", tui.Style.default().with_fg(tui.Color.blue())).with_alignment(.center),
+            tui.Line.new().push("Right aligned →", tui.Style.default().with_fg(tui.Color.yellow())).with_alignment(.right)
+        })
+        rich.block = tui.Block {
+            title: " Rich Span & Line "
+            borders: .rounded
+            border_style: tui.Style.default().with_fg(tui.Color.cyan())
+            padding: tui.Padding.xy(1, 1)
+        }
+        frame.render(rich, cols[0])
+
+        let wrapped = tui.Paragraph {
+            text: "Word wrapping preserves leading indentation automatically:\n\n  • First bullet point that wraps cleanly across multiple terminal lines.\n  • Second item with tab expansion and vertical/horizontal scrolling."
+            wrap: true
+            block: tui.Block {
+                title: " Wrapped Paragraph "
+                borders: .rounded
+                border_style: tui.Style.default().with_fg(tui.Color.green())
+                padding: tui.Padding.xy(1, 1)
+            }
+        }
+        frame.render(wrapped, cols[1])
+    })
+    save_svg(dir, "widget-paragraph.svg", buf, SvgOptions { title: "Paragraph, Span & Line — rich text" })
+}
+
+fn gen_widget_list_scrollbar(dir: String) {
+    let buf = render_frame(74, 13, fn(frame: tui.Frame) {
+        let items = Array[tui.Line]{
+            tui.Line.new().push("[✓] ", tui.Style.default().with_fg(tui.Color.green())).push("Implement DEC 2026 synchronized output"),
+            tui.Line.new().push("[✓] ", tui.Style.default().with_fg(tui.Color.green())).push("Add SGR 1006 mouse & Kitty keyboard protocol"),
+            tui.Line.new().push("[▶] ", tui.Style.default().with_fg(tui.Color.yellow()).with_bold()).push("Build GitHub Pages interactive tutorial", tui.Style.default().with_bold()),
+            tui.Line.new().push("[ ] ", tui.Style.default().with_dim()).push("Add inline viewport scrollback demo"),
+            tui.Line.new().push("[ ] ", tui.Style.default().with_dim()).push("Publish v0.12.0 release notes"),
+            tui.Line.new().push("[ ] ", tui.Style.default().with_dim()).push("Benchmark zero-copy Buffer.set_bytes()"),
+            tui.Line.new().push("[ ] ", tui.Style.default().with_dim()).push("Add custom theme loader from JSON"),
+            tui.Line.new().push("[ ] ", tui.Style.default().with_dim()).push("Write integration tests for TextArea"),
+            tui.Line.new().push("[ ] ", tui.Style.default().with_dim()).push("Optimize BrailleGrid circle rasterizer"),
+            tui.Line.new().push("[ ] ", tui.Style.default().with_dim()).push("Support OSC 52 clipboard in example app")
+        }
+        let list = tui.List.from_lines(items)
+        list.selected = 2
+        list.highlight_symbol = "▸ "
+        list.highlight_style = tui.Style.default().with_fg(tui.Color.black()).with_bg(tui.Color.cyan()).with_bold()
+        list.block = tui.Block {
+            title: " Release Checklist (3 / 10) "
+            borders: .rounded
+            border_style: tui.Style.default().with_fg(tui.Color.cyan())
+            padding: tui.Padding.xy(1, 0)
+        }
+        frame.render(list, frame.area)
+
+        let sb = tui.Scrollbar.vertical(10, 2)
+        sb.viewport_length = 9
+        sb.begin_symbol = "▲"
+        sb.end_symbol = "▼"
+        sb.thumb_style = tui.Style.default().with_fg(tui.Color.cyan())
+        frame.render(sb, tui.Rect.new(frame.area.right() - 1, frame.area.y + 1, 1, frame.area.height - 2))
+    })
+    save_svg(dir, "widget-list-scrollbar.svg", buf, SvgOptions { title: "List & Scrollbar — rich items & thumb" })
+}
+
+fn gen_widget_table(dir: String) {
+    let buf = render_frame(74, 13, fn(frame: tui.Frame) {
+        let table = tui.Table {
+            headers: Array[String]{ "Package", "Version", "Size", "Tests", "Status" }
+            rows: Array[Array[String]]{
+                Array[String]{ "valk-tui", "0.12.0", "142 KB", "56 / 56", "PASS" },
+                Array[String]{ "valk-http", "0.9.4", "218 KB", "42 / 42", "PASS" },
+                Array[String]{ "valk-json", "1.1.2", "64 KB", "31 / 31", "PASS" },
+                Array[String]{ "valk-sql", "0.8.0", "310 KB", "28 / 29", "WARN" },
+                Array[String]{ "valk-crypto", "1.0.1", "195 KB", "64 / 64", "PASS" }
+            }
+            footer: Array[String]{ "5 packages", "", "929 KB", "221 / 222", "99.5%" }
+            widths: Array[tui.Constraint]{
+                tui.Constraint.fill(2),
+                tui.Constraint.fixed(9),
+                tui.Constraint.fixed(9),
+                tui.Constraint.fixed(11),
+                tui.Constraint.fixed(8)
+            }
+            column_alignments: Array[tui.Alignment]{ .left, .center, .right, .right, .right }
+            selected: 0
+            header_style: tui.Style.default().with_fg(tui.Color.yellow()).with_bold()
+            alt_row_style: tui.Style.default().with_bg(tui.Color.rgb(34, 36, 54))
+            highlight_style: tui.Style.default().with_fg(tui.Color.black()).with_bg(tui.Color.cyan()).with_bold()
+            highlight_symbol: "▶ "
+            footer_style: tui.Style.default().with_fg(tui.Color.cyan()).with_bold()
+            block: tui.Block {
+                title: " Workspace Packages "
+                borders: .rounded
+                border_style: tui.Style.default().with_fg(tui.Color.blue())
+            }
+        }
+        frame.render(table, frame.area)
+    })
+    save_svg(dir, "widget-table.svg", buf, SvgOptions { title: "Table — constraints, alignment, zebra & footer" })
+}
+
+fn gen_widget_gauges_spinner(dir: String) {
+    let buf = render_frame(74, 15, fn(frame: tui.Frame) {
+        let rows = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fixed(3),
+            tui.Constraint.fixed(3),
+            tui.Constraint.fixed(1),
+            tui.Constraint.fixed(1),
+            tui.Constraint.fixed(1),
+            tui.Constraint.fixed(1),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(frame.area.inner(1, 0))
+
+        let g1 = tui.Gauge {
+            ratio: 0.78
+            label: "Build Progress — 78%"
+            gauge_style: tui.Style.default().with_fg(tui.Color.green())
+            block: tui.Block { title: " Gauge (1/8th smooth blocks) ", borders: .rounded, border_style: tui.Style.default().with_fg(tui.Color.green()) }
+        }
+        frame.render(g1, rows[0])
+
+        let g2 = tui.Gauge {
+            ratio: 0.37
+            label: "Memory — 5.9 / 16.0 GB"
+            gauge_style: tui.Style.default().with_fg(tui.Color.magenta())
+            block: tui.Block { title: " Gauge (custom label) ", borders: .rounded, border_style: tui.Style.default().with_fg(tui.Color.magenta()) }
+        }
+        frame.render(g2, rows[1])
+
+        let lg1 = tui.LineGauge.percent(86)
+        lg1.label = "Upload  86%"
+        lg1.filled_style = tui.Style.default().with_fg(tui.Color.cyan())
+        frame.render(lg1, rows[2])
+
+        let lg2 = tui.LineGauge.percent(42)
+        lg2.label = "Verify  42%"
+        lg2.filled_style = tui.Style.default().with_fg(tui.Color.yellow())
+        frame.render(lg2, rows[3])
+
+        let div = tui.Divider.horizontal(" Spinners / Throbbers ")
+        div.label_style = tui.Style.default().with_fg(tui.Color.blue()).with_bold()
+        frame.render(div, rows[4])
+
+        let scols = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.fill(1),
+            tui.Constraint.fill(1),
+            tui.Constraint.fill(1),
+            tui.Constraint.fill(1)
+        }).split(rows[5])
+
+        let s1 = tui.Spinner.dots("dots")
+        s1.frame_index = 2
+        s1.style = tui.Style.default().with_fg(tui.Color.cyan())
+        let s2 = tui.Spinner.arc("arc")
+        s2.frame_index = 1
+        s2.style = tui.Style.default().with_fg(tui.Color.green())
+        let s3 = tui.Spinner.circle("circle")
+        s3.frame_index = 1
+        s3.style = tui.Style.default().with_fg(tui.Color.yellow())
+        let s4 = tui.Spinner.line("line")
+        s4.frame_index = 3
+        s4.style = tui.Style.default().with_fg(tui.Color.magenta())
+
+        frame.render(s1, scols[0])
+        frame.render(s2, scols[1])
+        frame.render(s3, scols[2])
+        frame.render(s4, scols[3])
+    })
+    save_svg(dir, "widget-gauges-spinner.svg", buf, SvgOptions { title: "Gauge, LineGauge, Divider & Spinner" })
+}
+
+fn gen_widget_charts(dir: String) {
+    let buf = render_frame(78, 18, fn(frame: tui.Frame) {
+        let rows = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fixed(10),
+            tui.Constraint.fill(1)
+        }).split(frame.area)
+
+        let chart = tui.Chart {
+            datasets: Array[tui.Dataset]{
+                tui.Dataset.new("CPU %", Array[tui.Point]{
+                    tui.Point.new(0.0, 22.0), tui.Point.new(1.0, 35.0), tui.Point.new(2.0, 48.0),
+                    tui.Point.new(3.0, 42.0), tui.Point.new(4.0, 68.0), tui.Point.new(5.0, 75.0),
+                    tui.Point.new(6.0, 62.0), tui.Point.new(7.0, 84.0), tui.Point.new(8.0, 72.0)
+                }, tui.Style.default().with_fg(tui.Color.cyan())),
+                tui.Dataset.new("Mem %", Array[tui.Point]{
+                    tui.Point.new(0.0, 40.0), tui.Point.new(1.0, 42.0), tui.Point.new(2.0, 45.0),
+                    tui.Point.new(3.0, 50.0), tui.Point.new(4.0, 52.0), tui.Point.new(5.0, 55.0),
+                    tui.Point.new(6.0, 54.0), tui.Point.new(7.0, 58.0), tui.Point.new(8.0, 60.0)
+                }, tui.Style.default().with_fg(tui.Color.magenta()))
+            }
+            x_axis: tui.Axis { title: "Time", labels: Array[String]{ "00s", "30s", "60s" } }
+            y_axis: tui.Axis { min: 0.0, max: 100.0, labels: Array[String]{ "0", "50", "100" } }
+            block: tui.Block { title: " Chart (Braille Multi-Series) ", borders: .rounded, border_style: tui.Style.default().with_fg(tui.Color.cyan()) }
+        }
+        frame.render(chart, rows[0])
+
+        let bot = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.percent(55),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(rows[1])
+
+        let bars = tui.BarChart {
+            bars: Array[tui.Bar]{
+                tui.Bar.new("Mon", 42, tui.Style.default().with_fg(tui.Color.blue())),
+                tui.Bar.new("Tue", 68, tui.Style.default().with_fg(tui.Color.cyan())),
+                tui.Bar.new("Wed", 94, tui.Style.default().with_fg(tui.Color.green())),
+                tui.Bar.new("Thu", 76, tui.Style.default().with_fg(tui.Color.yellow())),
+                tui.Bar.new("Fri", 58, tui.Style.default().with_fg(tui.Color.magenta()))
+            }
+            bar_width: 5
+            bar_gap: 2
+            block: tui.Block { title: " BarChart ", borders: .rounded, border_style: tui.Style.default().with_fg(tui.Color.green()) }
+        }
+        frame.render(bars, bot[0])
+
+        let spark = tui.Sparkline {
+            data: Array[uint]{ 12, 18, 25, 40, 32, 55, 70, 62, 48, 82, 95, 88, 72, 60, 76, 90, 84, 66, 52, 68, 74, 86, 92, 78, 64, 58, 72, 80, 68, 54 }
+            style: tui.Style.default().with_fg(tui.Color.yellow())
+            block: tui.Block { title: " Sparkline (multi-row) ", borders: .rounded, border_style: tui.Style.default().with_fg(tui.Color.yellow()) }
+        }
+        frame.render(spark, bot[1])
+    })
+    save_svg(dir, "widget-charts.svg", buf, SvgOptions { title: "Chart, BarChart & Sparkline" })
+}
+
+fn gen_widget_canvas(dir: String) {
+    let buf = render_frame(76, 16, fn(frame: tui.Frame) {
+        let cols = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.percent(50),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(frame.area)
+
+        let c1 = tui.Canvas.new(-100.0, 100.0, -100.0, 100.0, .braille)
+        c1.block = tui.Block {
+            title: " Canvas (Braille 2x4) "
+            borders: .rounded
+            border_style: tui.Style.default().with_fg(tui.Color.cyan())
+        }
+        c1.paint_with(cols[0], frame.buffer, fn(ctx: tui.CanvasContext) {
+            ctx.draw_rect(-85.0, -75.0, 170.0, 150.0, tui.Color.bright_black())
+            ctx.draw_circle(0.0, 0.0, 58.0, tui.Color.cyan())
+            ctx.draw_line(-80.0, -65.0, 80.0, 65.0, tui.Color.magenta())
+            ctx.draw_line(-80.0, 65.0, 80.0, -65.0, tui.Color.yellow())
+            ctx.print_text(-18.0, 0.0, "Valk!", tui.Style.default().with_fg(tui.Color.bright_white()).with_bold())
+        })
+
+        let c2 = tui.Canvas.new(0.0, 32.0, 0.0, 24.0, .half_block)
+        c2.block = tui.Block {
+            title: " Canvas (Half-Block 1x2) "
+            borders: .rounded
+            border_style: tui.Style.default().with_fg(tui.Color.magenta())
+        }
+        c2.paint_with(cols[1], frame.buffer, fn(ctx: tui.CanvasContext) {
+            // Draw colorful stacked bars & a diamond in half-block resolution
+            let x: uint = 2
+            while x < 30 {
+                let fx = x.to(f64)
+                let h = 6.0 + ((x * 7) % 13).to(f64)
+                let col = x < 10 ? tui.Color.cyan() : (x < 20 ? tui.Color.magenta() : tui.Color.green())
+                ctx.draw_line(fx, 1.0, fx, h, col)
+                x += 2
+            }
+            ctx.draw_rect(3.0, 15.0, 12.0, 7.0, tui.Color.yellow())
+            ctx.print_text(5.0, 18.0, "2x Y-res", tui.Style.default().with_fg(tui.Color.bright_white()).with_bold())
+        })
+    })
+    save_svg(dir, "widget-canvas.svg", buf, SvgOptions { title: "Canvas — Braille & Half-Block vector drawing" })
+}
+
+fn gen_widget_inputs(dir: String) {
+    let buf = render_frame(76, 16, fn(frame: tui.Frame) {
+        let cols = tui.Layout.horizontal(Array[tui.Constraint]{
+            tui.Constraint.percent(46),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(frame.area)
+
+        let left = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fixed(3),
+            tui.Constraint.fixed(3),
+            tui.Constraint.fixed(4),
+            tui.Constraint.fill(1)
+        }).with_gap(1).split(cols[0])
+
+        let user_in = tui.TextInput.new("Enter username...")
+        user_in.set_value("0xlorenz")
+        user_in.focused = true
+        user_in.block = tui.Block { title: " Username ", borders: .rounded, border_style: tui.Style.default().with_fg(tui.Color.cyan()) }
+        frame.render(user_in, left[0])
+
+        let pass_in = tui.TextInput.new("Password...")
+        pass_in.set_value("supersecret123")
+        pass_in.mask = "•"
+        pass_in.focused = false
+        pass_in.block = tui.Block { title: " API Token (masked) ", borders: .rounded, border_style: tui.Style.default().with_fg(tui.Color.blue()) }
+        frame.render(pass_in, left[1])
+
+        let email_in = tui.TextInput.new("Email...")
+        email_in.set_value("not-an-email")
+        email_in.focused = false
+        email_in.error = "Must include '@'"
+        email_in.block = tui.Block { title: " Email (validated) ", borders: .rounded, border_style: tui.Style.default().with_fg(tui.Color.red()) }
+        frame.render(email_in, left[2])
+
+        let ta = tui.TextArea.new("use tui\n\nfn main() {\n    let term = tui.Terminal.stdio()\n    // Edit multi-line UTF-8 text\n    // with line numbers & selection!\n}")
+        ta.show_line_numbers = true
+        ta.cursor_row = 3
+        ta.cursor_col = 15
+        ta.block = tui.Block {
+            title: " TextArea (main.valk) "
+            borders: .rounded
+            border_style: tui.Style.default().with_fg(tui.Color.green())
+        }
+        frame.render(ta, cols[1])
+    })
+    save_svg(dir, "widget-inputs.svg", buf, SvgOptions {
+        title: "TextInput & TextArea — masking, validation & line numbers"
+    })
+}
+
+fn gen_widget_tree(dir: String) {
+    let buf = render_frame(74, 15, fn(frame: tui.Frame) {
+        let src = tui.TreeNode.branch("src/", Array[tui.TreeNode]{
+            tui.TreeNode.leaf("app.valk", tui.Style.default().with_fg(tui.Color.cyan())),
+            tui.TreeNode.leaf("buffer.valk", tui.Style.default().with_fg(tui.Color.cyan())),
+            tui.TreeNode.leaf("canvas.valk", tui.Style.default().with_fg(tui.Color.cyan())),
+            tui.TreeNode.leaf("layout.valk", tui.Style.default().with_fg(tui.Color.cyan())),
+            tui.TreeNode.leaf("widgets.valk", tui.Style.default().with_fg(tui.Color.cyan()))
+        }, true)
+        let tests = tui.TreeNode.branch("tests/", Array[tui.TreeNode]{
+            tui.TreeNode.leaf("buffer.valk"),
+            tui.TreeNode.leaf("widgets.valk")
+        }, false)
+        let docs = tui.TreeNode.branch("docs/", Array[tui.TreeNode]{
+            tui.TreeNode.leaf("api.md", tui.Style.default().with_fg(tui.Color.yellow()))
+        }, true)
+        let root = tui.TreeNode.branch("valk-tui/", Array[tui.TreeNode]{
+            src,
+            tests,
+            docs,
+            tui.TreeNode.leaf("valk.json", tui.Style.default().with_fg(tui.Color.green())),
+            tui.TreeNode.leaf("README.md", tui.Style.default().with_fg(tui.Color.yellow()))
+        }, true)
+
+        let tree = tui.TreeView.new(Array[tui.TreeNode]{ root })
+        tree.selected = 3
+        tree.highlight_symbol = "▸ "
+        tree.highlight_style = tui.Style.default().with_fg(tui.Color.black()).with_bg(tui.Color.cyan()).with_bold()
+        tree.block = tui.Block {
+            title: " TreeView — Project Explorer (←/→ collapse/expand) "
+            borders: .rounded
+            border_style: tui.Style.default().with_fg(tui.Color.cyan())
+            padding: tui.Padding.xy(1, 0)
+        }
+        frame.render(tree, frame.area)
+    })
+    save_svg(dir, "widget-tree.svg", buf, SvgOptions { title: "TreeView — collapsible hierarchy" })
+}
+
+fn gen_widget_overlays(dir: String) {
+    let buf = render_frame(78, 17, fn(frame: tui.Frame) {
+        let rows = tui.Layout.vertical(Array[tui.Constraint]{
+            tui.Constraint.fill(1),
+            tui.Constraint.fixed(1)
+        }).split(frame.area)
+
+        let bg_text = tui.Paragraph {
+            text: "Background workspace content is automatically dimmed when a Dialog or Confirm modal opens on top.\n\nToastManager stacks timed notifications in any corner without blocking input."
+            wrap: true
+            block: tui.Block { title: " Workspace ", borders: .rounded, padding: tui.Padding.xy(2, 1) }
+        }
+        frame.render(bg_text, rows[0])
+
+        let confirm = tui.Confirm.new(
+            " Deploy v0.12.0 ",
+            "Publish release artifacts to production?\nAll 56 unit tests passed.",
+            "Deploy",
+            "Cancel"
+        )
+        confirm.dialog.width = 46
+        confirm.dialog.height = 8
+        confirm.dialog.border_style = tui.Style.default().with_fg(tui.Color.cyan())
+        confirm.dialog.title_style = tui.Style.default().with_fg(tui.Color.cyan()).with_bold()
+        confirm.dialog.focused_button_style = tui.Style.default().with_fg(tui.Color.black()).with_bg(tui.Color.green()).with_bold()
+        frame.render(confirm, rows[0])
+
+        let toasts = tui.ToastManager.new(.top_right)
+        toasts.max_width = 28
+        toasts.success("Build succeeded (1.2s)")
+        toasts.info("2 peers connected")
+        frame.render(toasts, rows[0])
+
+        let bar = tui.StatusBar {
+            hints: Array[tui.KeyHint]{
+                tui.KeyHint.new("←/→", "Focus"),
+                tui.KeyHint.new("Enter", "Accept"),
+                tui.KeyHint.new("Esc", "Dismiss")
+            }
+            right: "valk-tui 0.12 "
+            style: tui.Style.default().with_bg(tui.Color.rgb(40, 42, 60)).with_fg(tui.Color.white())
+            key_style: tui.Style.default().with_fg(tui.Color.cyan()).with_bold()
+            desc_style: tui.Style.default().with_dim()
+        }
+        frame.render(bar, rows[1])
+    })
+    save_svg(dir, "widget-overlays.svg", buf, SvgOptions { title: "Dialog/Confirm, ToastManager & StatusBar" })
+}
+
+fn render_theme_card(frame: tui.Frame, area: tui.Rect, theme: tui.Theme, label: String) {
+    let blk = theme.block(" " + label + " ", true)
+    frame.render(blk, area)
+    let inner = blk.inner(area)
+    if inner.height < 4 : return
+
+    let rows = tui.Layout.vertical(Array[tui.Constraint]{
+        tui.Constraint.fixed(1),
+        tui.Constraint.fixed(1),
+        tui.Constraint.fixed(1),
+        tui.Constraint.fill(1)
+    }).split(inner)
+
+    frame.render(tui.Paragraph { text: "▸ Active item", style: theme.highlight_style() }, rows[0])
+    let badges = tui.Paragraph.from_lines(Array[tui.Line]{
+        tui.Line.new().push("OK ", theme.success_style().with_bold()).push("WARN ", theme.warning_style().with_bold()).push("ERR ", theme.error_style().with_bold()).push("INFO", theme.info_style().with_bold())
+    })
+    badges.style = theme.base_style()
+    frame.render(badges, rows[1])
+
+    let lg = tui.LineGauge.percent(72)
+    lg.show_percent = false
+    lg.style = theme.base_style()
+    lg.filled_style = tui.Style { fg: theme.accent }
+    lg.unfilled_style = theme.muted_style()
+    frame.render(lg, rows[2])
+
+    frame.render(tui.Paragraph { text: "Muted caption", style: theme.muted_style() }, rows[3])
+}
+
+fn gen_widget_themes(dir: String) {
+    let buf = render_frame(78, 15, fn(frame: tui.Frame) {
+        let grid = tui.Grid.new(
+            Array[tui.Constraint]{ tui.Constraint.fill(1), tui.Constraint.fill(1) },
+            Array[tui.Constraint]{ tui.Constraint.fill(1), tui.Constraint.fill(1), tui.Constraint.fill(1) }
+        ).with_gap(1).split(frame.area)
+
+        render_theme_card(frame, grid[0][0], tui.Theme.catppuccin_mocha(), "catppuccin_mocha")
+        render_theme_card(frame, grid[0][1], tui.Theme.tokyo_night(), "tokyo_night")
+        render_theme_card(frame, grid[0][2], tui.Theme.dracula(), "dracula")
+        render_theme_card(frame, grid[1][0], tui.Theme.nord(), "nord")
+        render_theme_card(frame, grid[1][1], tui.Theme.dark(), "dark")
+        render_theme_card(frame, grid[1][2], tui.Theme.light(), "light")
+    })
+    save_svg(dir, "widget-themes.svg", buf, SvgOptions { title: "Theme Presets — 6 truecolor palettes (plus ansi & high_contrast)" })
+}
+
+fn main() {
+    let out_dir = "site/images"
+    fs.create_dir_all(out_dir) ! panic("Failed to create " + out_dir)
+    println("Generating valk-tui documentation SVGs into " + out_dir + "...")
+
+    gen_tutorial_01_hello(out_dir)
+    gen_tutorial_02_layout(out_dir)
+    gen_tutorial_03_interactive(out_dir)
+    gen_tutorial_04_dashboard(out_dir)
+    gen_tutorial_05_overlays(out_dir)
+    gen_tutorial_06_complete(out_dir)
+
+    gen_widget_blocks(out_dir)
+    gen_widget_layout_grid(out_dir)
+    gen_widget_paragraph(out_dir)
+    gen_widget_list_scrollbar(out_dir)
+    gen_widget_table(out_dir)
+    gen_widget_gauges_spinner(out_dir)
+    gen_widget_charts(out_dir)
+    gen_widget_canvas(out_dir)
+    gen_widget_inputs(out_dir)
+    gen_widget_tree(out_dir)
+    gen_widget_overlays(out_dir)
+    gen_widget_themes(out_dir)
+
+    println("Done! Generated 18 SVG screenshots.")
+}
